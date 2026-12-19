@@ -73,6 +73,24 @@ struct DashboardApp {
     map_project_id: String,
     map_label: String,
     map_local_path: String,
+    daemon_spawned_at: Option<Instant>,
+    connection_banner: bool,
+}
+
+fn try_spawn_sibling_daemon() -> bool {
+    let exe_name = if cfg!(windows) {
+        "chatsync-daemon.exe"
+    } else {
+        "chatsync-daemon"
+    };
+    let Some(daemon_path) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(exe_name)))
+        .filter(|p| p.exists())
+    else {
+        return false;
+    };
+    std::process::Command::new(daemon_path).spawn().is_ok()
 }
 
 impl DashboardApp {
@@ -99,8 +117,15 @@ impl DashboardApp {
             map_project_id: String::new(),
             map_label: String::new(),
             map_local_path: String::new(),
+            daemon_spawned_at: None,
+            connection_banner: false,
         };
         app.refresh();
+        if app.snap.is_none() && try_spawn_sibling_daemon() {
+            app.daemon_spawned_at = Some(Instant::now());
+            app.connection_banner = true;
+            app.banner = Some((true, "Starting background tray daemon…".into()));
+        }
         app
     }
 
@@ -108,6 +133,11 @@ impl DashboardApp {
         self.last_refresh = Instant::now();
         match send_ipc(&self.home, &IpcCommand::GetSnapshot) {
             Ok(resp) => {
+                self.daemon_spawned_at = None;
+                if self.connection_banner {
+                    self.banner = None;
+                    self.connection_banner = false;
+                }
                 if let Some(s) = resp.snapshot {
                     if !self.cloud_initialized {
                         self.provider = s.config.cloud.provider;
@@ -128,13 +158,24 @@ impl DashboardApp {
                     self.snap = Some(s);
                 }
             }
-            Err(e) => self.banner = Some((false, e)),
+            Err(e) => {
+                let still_starting = self
+                    .daemon_spawned_at
+                    .map(|t| t.elapsed() < Duration::from_secs(10))
+                    .unwrap_or(false);
+                if !still_starting {
+                    self.daemon_spawned_at = None;
+                    self.connection_banner = true;
+                    self.banner = Some((false, e));
+                }
+            }
         }
     }
 
     fn exec(&mut self, cmd: IpcCommand) {
         match send_ipc(&self.home, &cmd) {
             Ok(resp) => {
+                self.connection_banner = false;
                 self.banner = Some((resp.ok, resp.message));
                 if let Some(code) = resp.pairing_code {
                     self.exported_code = code;
@@ -143,18 +184,26 @@ impl DashboardApp {
                     self.snap = Some(s);
                 }
             }
-            Err(e) => self.banner = Some((false, e)),
+            Err(e) => {
+                self.connection_banner = true;
+                self.banner = Some((false, e));
+            }
         }
     }
 }
 
 impl eframe::App for DashboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Gentle 2s refresh ONLY while dashboard window is open (exits completely on close!).
-        if self.last_refresh.elapsed() >= Duration::from_secs(2) {
+        // Poll quickly only during initial daemon startup, then gently every 2s while open.
+        let interval = if self.daemon_spawned_at.is_some() {
+            Duration::from_millis(350)
+        } else {
+            Duration::from_secs(2)
+        };
+        if self.last_refresh.elapsed() >= interval {
             self.refresh();
         }
-        ctx.request_repaint_after(Duration::from_secs(2));
+        ctx.request_repaint_after(interval);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {

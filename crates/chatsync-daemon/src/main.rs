@@ -94,6 +94,20 @@ fn main() -> anyhow::Result<()> {
         return run_cli_command(&home, cmd);
     }
 
+    // Prevent duplicate tray daemon instances on double-click or Start Menu relaunch.
+    #[cfg(windows)]
+    let _single_instance = {
+        match acquire_single_instance_mutex() {
+            Some(guard) => guard,
+            None => {
+                if !cli.headless {
+                    tray::launch_dashboard_subprocess();
+                }
+                return Ok(());
+            }
+        }
+    };
+
     // Apply Windows EcoQoS (Efficiency Mode) + below-normal priority immediately.
     let eco_qos = enable_efficiency_mode();
     tracing::info!(eco_qos, "chatsync-daemon starting");
@@ -214,4 +228,34 @@ fn send_and_print(home: &std::path::Path, cmd: IpcCommand) -> anyhow::Result<()>
         .map_err(anyhow::Error::msg)?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     Ok(())
+}
+
+#[cfg(windows)]
+struct MutexGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> Option<MutexGuard> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\chatsync-daemon.singleton\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // Fail open so we never block daemon startup on an unexpected API error.
+        return Some(MutexGuard(std::ptr::null_mut()));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(MutexGuard(handle))
 }

@@ -21,7 +21,15 @@ Written in **Rust** for minimal idle CPU (~0%), tiny memory (~8–15 MB resident
   - **Google Antigravity (`chatsync-adapter-antigravity`):** WAL-gated per-conversation SQLite snapshots with `PRAGMA quick_check`, per-conversation `conversation_summaries.db` row merge with `workspace_uris` remapping (preserving `conversations_fts`), incremental `brain/` artifacts, and read-only `agyhub_summaries_proto.pb` protection.
 - **Safety First:** Strict auth/token/log denylist, zero-knowledge client-side XChaCha20-Poly1305 encryption, causal conflict detection with zero-data-loss session forking, schema-drift fail-closed checks, bounded local rollback snapshots, and persistent `pending_cloud/` checkpoint staging (100 MB cap, AC-only stale cleanup > 7 days).
 
-## Quick Start
+## Install (Windows — No PowerShell Needed)
+1. Go to the **[Latest Release](https://github.com/philipmoe/threadloom/releases/latest)**.
+2. Download **`threadloom-Setup-0.1.0-x64.exe`** and double-click it.
+3. Click through the installer (installs per-user with **no admin rights required**; adds Start Menu shortcuts, optional Windows login autostart, and a clean Add/Remove Programs uninstaller).
+4. It launches the background tray daemon and opens the Dashboard right away — and stays in safe **Inspect Mode** until you opt in.
+
+> **Note:** The installer is currently unsigned, so Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** (you can verify the SHA-256 checksum listed on the release page).
+
+## Build from Source (Developers)
 ```bash
 # Run Phase 0/2 read-only schema check against your installed agents
 cargo run -p chatsync-daemon -- phase0-check
