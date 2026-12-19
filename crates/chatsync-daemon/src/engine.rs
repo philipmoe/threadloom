@@ -1224,7 +1224,7 @@ impl Engine {
                             Err(e) => tracing::warn!("LAN push to {} failed: {e}", peer.device_name),
                         }
                     }
-                    if ok_any && cfg.sync_mode == SyncMode::Auto {
+                    if ok_any && cfg.sync_mode == SyncMode::Auto && cfg.cloud.enabled {
                         if let Err(e) = save_pending_cloud_pack(
                             &self.home,
                             &pack_hash,
@@ -1578,7 +1578,14 @@ impl Engine {
                 st.antigravity_schema.compatible,
             )
         };
-        let Ok(pack) = open_pack_portable(&vault_key, sealed, Some(pack_hash)) else {
+        let key_for_open = Arc::clone(&vault_key);
+        let sealed_owned = sealed.to_vec();
+        let hash_owned = pack_hash.to_string();
+        let open_res = tokio::task::spawn_blocking(move || {
+            open_pack_portable(&key_for_open, &sealed_owned, Some(&hash_owned))
+        })
+        .await;
+        let Ok(Ok(pack)) = open_res else {
             tracing::warn!("Rejected invalid/tampered pack {pack_hash} via {via}");
             return;
         };
@@ -1588,10 +1595,11 @@ impl Engine {
             st.active_route = format!("Received via {via}");
             st.last_sync_at = Some(Utc::now());
         }
-        {
-            let cat = self.catalog.lock().unwrap();
-            for entry in &pack.entries {
-                let res = match entry.agent {
+        // Process one entry at a time so `catalog.lock()` is released between items and IPC stays instant!
+        for entry in &pack.entries {
+            let res = {
+                let cat = self.catalog.lock().unwrap();
+                match entry.agent {
                     AgentKind::ClaudeCode => {
                         if !cfg.enable_claude_code || !claude_ok {
                             continue;
@@ -1613,68 +1621,84 @@ impl Engine {
                         self.antigravity
                             .import_entry(entry, sender_id, &cat, &self.rollback, false)
                     }
-                };
-                match res {
-                    Ok(ImportOutcome::Queued { reason }) => {
-                        if let Ok(raw) = serde_json::to_vec(entry) {
-                            let rec = PendingImportRecord {
-                                id: Uuid::new_v4().to_string(),
-                                agent: entry.agent,
-                                session_id: entry.session_id.clone(),
-                                target_path: entry.rel_path.clone(),
-                                pack_hash: pack_hash.to_string(),
-                                reason,
-                                created_at: Utc::now(),
-                            };
-                            let _ = cat.queue_pending_import(&rec, &raw);
-                        }
-                    }
-                    Ok(ImportOutcome::Applied { .. })
-                    | Ok(ImportOutcome::Forked { .. })
-                    | Ok(ImportOutcome::SkippedNoOp) => {}
-                    Err(e) => tracing::warn!(
-                        "Import failed for {} ({}): {e}",
-                        entry.session_id,
-                        entry.agent.as_str()
-                    ),
                 }
+            };
+            match res {
+                Ok(ImportOutcome::Queued { reason }) => {
+                    if let Ok(raw) = serde_json::to_vec(entry) {
+                        let rec = PendingImportRecord {
+                            id: Uuid::new_v4().to_string(),
+                            agent: entry.agent,
+                            session_id: entry.session_id.clone(),
+                            target_path: entry.rel_path.clone(),
+                            pack_hash: pack_hash.to_string(),
+                            reason,
+                            created_at: Utc::now(),
+                        };
+                        let cat = self.catalog.lock().unwrap();
+                        let _ = cat.queue_pending_import(&rec, &raw);
+                    }
+                }
+                Ok(ImportOutcome::Applied { .. })
+                | Ok(ImportOutcome::Forked { .. })
+                | Ok(ImportOutcome::SkippedNoOp) => {}
+                Err(e) => tracing::warn!(
+                    "Import failed for {} ({}): {e}",
+                    entry.session_id,
+                    entry.agent.as_str()
+                ),
             }
+            tokio::task::yield_now().await;
         }
         self.notify_ui();
     }
 
     pub async fn apply_pending_imports(&self) -> Result<usize, String> {
-        let items = {
+        // Load metadata ONLY first, then fetch/apply/drop ONE payload blob at a time (tiny peak RAM!).
+        let records = {
             let cat = self.catalog.lock().unwrap();
-            cat.list_pending_imports().map_err(|e| e.to_string())?
+            cat.list_pending_import_metadata().map_err(|e| e.to_string())?
         };
         let mut applied = 0usize;
-        for (rec, payload) in items {
+        for rec in records {
+            let payload_opt = {
+                let cat = self.catalog.lock().unwrap();
+                cat.get_pending_import_payload(&rec.id)
+                    .map_err(|e| e.to_string())?
+            };
+            let Some(payload) = payload_opt else {
+                continue;
+            };
             let Ok(entry) = serde_json::from_slice::<chatsync_core::PackEntry>(&payload) else {
                 continue;
             };
-            let cat = self.catalog.lock().unwrap();
-            let res = match entry.agent {
-                AgentKind::ClaudeCode => self
-                    .claude
-                    .import_entry(&entry, "pending", &cat, &self.rollback, true),
-                AgentKind::Codex => self
-                    .codex
-                    .import_entry(&entry, "pending", &cat, &self.rollback, true),
-                AgentKind::Antigravity => self
-                    .antigravity
-                    .import_entry(&entry, "pending", &cat, &self.rollback, true),
+            drop(payload);
+            let res = {
+                let cat = self.catalog.lock().unwrap();
+                match entry.agent {
+                    AgentKind::ClaudeCode => self
+                        .claude
+                        .import_entry(&entry, "pending", &cat, &self.rollback, true),
+                    AgentKind::Codex => self
+                        .codex
+                        .import_entry(&entry, "pending", &cat, &self.rollback, true),
+                    AgentKind::Antigravity => self
+                        .antigravity
+                        .import_entry(&entry, "pending", &cat, &self.rollback, true),
+                }
             };
             match res {
                 Ok(ImportOutcome::Applied { .. })
                 | Ok(ImportOutcome::Forked { .. })
                 | Ok(ImportOutcome::SkippedNoOp) => {
+                    let cat = self.catalog.lock().unwrap();
                     let _ = cat.delete_pending_import(&rec.id);
                     applied += 1;
                 }
                 Ok(ImportOutcome::Queued { .. }) => {}
                 Err(e) => tracing::warn!("Pending apply error ({}): {e}", entry.agent.as_str()),
             }
+            tokio::task::yield_now().await;
         }
         self.notify_ui();
         Ok(applied)
@@ -1710,12 +1734,7 @@ impl Engine {
                     st.config.cloud.storage_cap_bytes,
                 )
                 .unwrap_or_default();
-            let p = cat
-                .list_pending_imports()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(r, _)| r)
-                .collect::<Vec<_>>();
+            let p = cat.list_pending_import_metadata().unwrap_or_default();
             let c = cat.list_unresolved_conflicts().unwrap_or_default();
             let m = cat.list_path_mappings().unwrap_or_default();
             (u, p, c, m)

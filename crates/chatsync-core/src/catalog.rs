@@ -346,6 +346,10 @@ impl Catalog {
     }
 
     pub fn queue_pending_import(&self, rec: &PendingImportRecord, payload: &[u8]) -> Result<(), CatalogError> {
+        let _ = self.conn.execute(
+            "DELETE FROM pending_imports WHERE agent = ?1 AND target_path = ?2 AND pack_hash = ?3",
+            params![rec.agent.as_str(), rec.target_path, rec.pack_hash],
+        );
         self.conn.execute(
             "INSERT OR REPLACE INTO pending_imports(id, agent, session_id, target_path, pack_hash, reason, payload, created_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -361,6 +365,44 @@ impl Catalog {
             ],
         )?;
         Ok(())
+    }
+
+    /// Fast metadata-only query (NEVER reads the `payload` BLOB column!).
+    /// Used by dashboard snapshots and tray refreshes so queued multi-hundred-MB imports stay <1 ms.
+    pub fn list_pending_import_metadata(&self) -> Result<Vec<PendingImportRecord>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent, session_id, target_path, pack_hash, reason, created_at
+             FROM pending_imports ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let agent_s: String = r.get(1)?;
+            let ts: String = r.get(6)?;
+            Ok(PendingImportRecord {
+                id: r.get(0)?,
+                agent: parse_agent(&agent_s),
+                session_id: r.get(2)?,
+                target_path: r.get(3)?,
+                pack_hash: r.get(4)?,
+                reason: r.get(5)?,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Fetch a single queued import payload BLOB on demand during apply (bounded memory).
+    pub fn get_pending_import_payload(&self, id: &str) -> Result<Option<Vec<u8>>, CatalogError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload FROM pending_imports WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, Vec<u8>>(0)?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn list_pending_imports(&self) -> Result<Vec<(PendingImportRecord, Vec<u8>)>, CatalogError> {

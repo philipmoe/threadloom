@@ -23,7 +23,7 @@ Written in **Rust** for minimal idle CPU (~0%), tiny memory (~8–15 MB resident
 
 ## Install (Windows — No PowerShell Needed)
 1. Go to the **[Latest Release](https://github.com/philipmoe/threadloom/releases/latest)**.
-2. Download **`threadloom-Setup-0.2.3-x64.exe`** and double-click it.
+2. Download **`threadloom-Setup-0.2.4-x64.exe`** and double-click it.
 3. Click through the installer (installs per-user with **no admin rights required**; adds Start Menu shortcuts, optional Windows login autostart, and a clean Add/Remove Programs uninstaller).
 4. It launches the background tray daemon and opens the Dashboard right away — and stays in safe **Inspect Mode** until you opt in.
 5. **Auto-Updates:** Future releases check GitHub Releases automatically (`If-None-Match` ETag 304 polling — 2 min on AC / 10 min on battery + instant on launch or **Check Now**), verify the installer's **SHA-256 digest** against GitHub, silently swap binaries with zero console flash or UAC prompt, and seamlessly relaunch the tray daemon (plus the Dashboard if it was open).
