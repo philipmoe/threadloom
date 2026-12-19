@@ -1,0 +1,37 @@
+[package]
+name = "chatsync-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+chatsync-adapter-antigravity.workspace = true
+chatsync-adapter-claude.workspace = true
+chatsync-adapter-codex.workspace = true
+chatsync-core.workspace = true
+chatsync-net.workspace = true
+chatsync-power.workspace = true
+chatsync-verifiers.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+hex.workspace = true
+muda.workspace = true
+notify.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }

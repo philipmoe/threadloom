@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chatsync-core",
+    "crates/chatsync-power",
+    "crates/chatsync-net",
+    "crates/chatsync-adapter-claude",
+    "crates/chatsync-adapter-codex",
+    "crates/chatsync-adapter-antigravity",
+    "crates/chatsync-verifiers",
+    "crates/chatsync-daemon",
+    "crates/chatsync-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+repository = "https://github.com/philipmoe/threadloom"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+eframe = "0.31"
+fastcdc = "3.2"
+hex = "0.4"
+hmac = "0.12"
+muda = "0.15"
+notify = "7.0"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+socket2 = "0.5"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal", "process"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.19"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+zstd = "0.13"
+
+chatsync-core = { path = "crates/chatsync-core" }
+chatsync-power = { path = "crates/chatsync-power" }
+chatsync-net = { path = "crates/chatsync-net" }
+chatsync-adapter-claude = { path = "crates/chatsync-adapter-claude" }
+chatsync-adapter-codex = { path = "crates/chatsync-adapter-codex" }
+chatsync-adapter-antigravity = { path = "crates/chatsync-adapter-antigravity" }
+chatsync-verifiers = { path = "crates/chatsync-verifiers" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
