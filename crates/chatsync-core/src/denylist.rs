@@ -77,6 +77,20 @@ pub fn is_denylisted(agent: AgentKind, rel_path: &str) -> bool {
             {
                 return true;
             }
+            // Skip high-noise ephemeral subtrees inside brain/<conversation_id>/ (scratch profiles,
+            // tool-output step dumps, background task logs, browser sandbox, verbose duplicate log).
+            if let Some(rest) = norm.strip_prefix("brain/") {
+                if let Some((_, sub)) = rest.split_once('/') {
+                    if sub.starts_with("scratch/")
+                        || sub.starts_with("browser_sandbox/")
+                        || sub.starts_with(".system_generated/steps/")
+                        || sub.starts_with(".system_generated/tasks/")
+                        || sub == ".system_generated/logs/transcript_full.jsonl"
+                    {
+                        return true;
+                    }
+                }
+            }
             false
         }
     }
@@ -117,6 +131,31 @@ mod tests {
 
         assert!(is_denylisted(AgentKind::Antigravity, "mcp_oauth_tokens.json"));
         assert!(is_denylisted(AgentKind::Antigravity, "daemon/state"));
+        assert!(is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/scratch/chrome-profile/model.tflite"
+        ));
+        assert!(is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/browser_sandbox/page.html"
+        ));
+        assert!(is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/.system_generated/steps/1/output.txt"
+        ));
+        assert!(is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/.system_generated/tasks/task-1.log"
+        ));
+        assert!(is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/.system_generated/logs/transcript_full.jsonl"
+        ));
+        assert!(!is_denylisted(
+            AgentKind::Antigravity,
+            "brain/abc/.system_generated/logs/transcript.jsonl"
+        ));
+        assert!(!is_denylisted(AgentKind::Antigravity, "brain/abc/plan.md"));
         assert!(!is_denylisted(
             AgentKind::Antigravity,
             "conversations/abc.db"

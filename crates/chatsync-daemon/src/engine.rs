@@ -333,9 +333,9 @@ pub struct Engine {
     home: PathBuf,
     catalog: Mutex<Catalog>,
     rollback: RollbackStore,
-    claude: ClaudeCodeAdapter,
-    codex: CodexAdapter,
-    antigravity: AntigravityAdapter,
+    claude: Arc<ClaudeCodeAdapter>,
+    codex: Arc<CodexAdapter>,
+    antigravity: Arc<AntigravityAdapter>,
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     lan_vault_key: Arc<RwLock<Arc<VaultKey>>>,
     state: RwLock<EngineState>,
@@ -370,9 +370,9 @@ impl Engine {
         }
         let catalog = Catalog::open(&home)?;
         let rollback = RollbackStore::new(&home, config.rollback_max_bytes)?;
-        let claude = ClaudeCodeAdapter::new(ClaudeCodeAdapter::default_root());
-        let codex = CodexAdapter::new(CodexAdapter::default_root());
-        let antigravity = AntigravityAdapter::new(AntigravityAdapter::default_root());
+        let claude = Arc::new(ClaudeCodeAdapter::new(ClaudeCodeAdapter::default_root()));
+        let codex = Arc::new(CodexAdapter::new(CodexAdapter::default_root()));
+        let antigravity = Arc::new(AntigravityAdapter::new(AntigravityAdapter::default_root()));
         let claude_schema = claude.verify_schema();
         let codex_schema = codex.verify_schema();
         let antigravity_schema = antigravity.verify_schema();
@@ -1107,13 +1107,17 @@ impl Engine {
                 return Ok(route_label(route, false));
             }
 
-            let mut deltas = Vec::new();
-            let mut export_errors = Vec::new();
-            let mut succeeded_any = false;
-            {
-                let cat = self.catalog.lock().unwrap();
+            let home_for_export = self.home.clone();
+            let claude_for_export = Arc::clone(&self.claude);
+            let codex_for_export = Arc::clone(&self.codex);
+            let ag_for_export = Arc::clone(&self.antigravity);
+            let (deltas, export_errors, succeeded_any) = tokio::task::spawn_blocking(move || {
+                let mut deltas = Vec::new();
+                let mut export_errors = Vec::new();
+                let mut succeeded_any = false;
+                let cat = Catalog::open(&home_for_export).map_err(|e| e.to_string())?;
                 if run_claude {
-                    match self.claude.export_deltas(&cat) {
+                    match claude_for_export.export_deltas(&cat) {
                         Ok(d) => {
                             succeeded_any = true;
                             deltas.extend(d);
@@ -1125,7 +1129,7 @@ impl Engine {
                     }
                 }
                 if run_codex {
-                    match self.codex.export_deltas(&cat) {
+                    match codex_for_export.export_deltas(&cat) {
                         Ok(d) => {
                             succeeded_any = true;
                             deltas.extend(d);
@@ -1137,7 +1141,7 @@ impl Engine {
                     }
                 }
                 if run_ag {
-                    match self.antigravity.export_deltas(&cat) {
+                    match ag_for_export.export_deltas(&cat) {
                         Ok(d) => {
                             succeeded_any = true;
                             deltas.extend(d);
@@ -1148,7 +1152,10 @@ impl Engine {
                         }
                     }
                 }
-            }
+                Ok::<_, String>((deltas, export_errors, succeeded_any))
+            })
+            .await
+            .map_err(|e| format!("Delta export task failed: {e}"))??;
             if !succeeded_any && !export_errors.is_empty() {
                 return Err(export_errors.join("; "));
             }
@@ -1179,11 +1186,11 @@ impl Engine {
                 return Ok(route_label(route, !lan_peers.is_empty()));
             }
 
-            // Capture lightweight offset updates and MOVE deltas (no giant Vec clone!).
+            // Capture lightweight offset updates (including sqlrow:// rows!) and MOVE deltas.
             let raw_batch_bytes: usize = deltas.iter().map(|e| e.payload.len()).sum();
+            let entry_count = deltas.len();
             let offset_updates: Vec<(AgentKind, String, u64, String)> = deltas
                 .iter()
-                .filter(|e| !e.rel_path.starts_with("sqlrow://"))
                 .map(|e| (e.agent, e.rel_path.clone(), e.total_size, e.full_blake3.clone()))
                 .collect();
 
@@ -1289,8 +1296,8 @@ impl Engine {
                 if st.recent_sent_packs.len() > 20 {
                     st.recent_sent_packs.remove(0);
                 }
-                // If this batch hit the size cap, schedule the next batch smoothly!
-                if raw_batch_bytes >= 12 * 1024 * 1024 {
+                // If this batch hit either the size or entry-count cap, schedule the next batch smoothly!
+                if raw_batch_bytes >= 12 * 1024 * 1024 || entry_count >= 48 {
                     let now = Instant::now();
                     st.dirty_since = Some(now);
                     st.last_change = Some(now);
@@ -2005,7 +2012,7 @@ impl Engine {
                 }
             }
             IpcCommand::SetAgentEnabled { agent, enabled } => {
-                {
+                let should_trigger = {
                     let mut st = self.state.write().await;
                     match agent {
                         AgentKind::ClaudeCode => st.config.enable_claude_code = enabled,
@@ -2013,6 +2020,10 @@ impl Engine {
                         AgentKind::Antigravity => st.config.enable_antigravity = enabled,
                     }
                     let _ = save_config(&self.home, &st.config);
+                    enabled && st.config.active_sync_enabled && st.config.sync_mode != SyncMode::Paused
+                };
+                if should_trigger {
+                    let _ = self.sync_trigger.send(SyncReason::FileChanged);
                 }
                 self.notify_ui();
                 IpcResponse {

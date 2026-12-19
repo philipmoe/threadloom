@@ -28,6 +28,20 @@ pub const SUMMARY_ROW_PREFIX: &str = "sqlrow://ag_summary/";
 /// Maximum size for individual files synced under `brain/<conversation_id>/`.
 pub const MAX_BRAIN_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Maximum combined raw payload bytes emitted in a single `export_deltas` batch
+/// so LAN packs stay well below the 64 MiB frame cap and keep peak RAM low.
+pub const MAX_EXPORT_BYTES: usize = 12 * 1024 * 1024;
+
+/// Maximum number of entries emitted in a single `export_deltas` batch.
+pub const MAX_EXPORT_ENTRIES: usize = 48;
+
+/// Maximum single conversation DB snapshot size eligible for pack export.
+pub const MAX_CONVERSATION_DB_BYTES: u64 = 48 * 1024 * 1024;
+
+fn batch_full(entries: &[PackEntry], batch_bytes: usize) -> bool {
+    !entries.is_empty() && (entries.len() >= MAX_EXPORT_ENTRIES || batch_bytes >= MAX_EXPORT_BYTES)
+}
+
 const SUMMARY_DB_NAME: &str = "conversation_summaries.db";
 const SUMMARY_TABLE: &str = "conversation_summaries";
 const SUMMARY_PK: &str = "conversation_id";
@@ -119,6 +133,7 @@ impl AntigravityAdapter {
         &self,
         catalog: &Catalog,
         out: &mut Vec<PackEntry>,
+        batch_bytes: &mut usize,
     ) -> Result<HashMap<String, (Option<String>, Option<String>)>, String> {
         let mut conv_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
         let db_path = self.root.join(SUMMARY_DB_NAME);
@@ -187,6 +202,7 @@ impl AntigravityAdapter {
             .map_err(|e| format!("prepare summary select failed: {e}"))?;
 
         let mut cache_rows = Vec::new();
+        let mut hit_cap = false;
         let mut rows = stmt
             .query([])
             .map_err(|e| format!("query summary rows failed: {e}"))?;
@@ -250,6 +266,12 @@ impl AntigravityAdapter {
             let total_size = payload.len() as u64;
             let parent_hash = prev.map(|(_, h, _)| h);
 
+            if batch_full(out, *batch_bytes) {
+                hit_cap = true;
+                break;
+            }
+
+            *batch_bytes += payload.len();
             out.push(PackEntry {
                 agent: AgentKind::Antigravity,
                 session_id: conv_id,
@@ -267,12 +289,14 @@ impl AntigravityAdapter {
             });
         }
 
-        let cache_state = SummaryCacheState {
-            fp_sig,
-            rows: cache_rows,
-        };
-        if let Ok(json) = serde_json::to_string(&cache_state) {
-            let _ = catalog.set_kv("ag_sum_cache", &json);
+        if !hit_cap {
+            let cache_state = SummaryCacheState {
+                fp_sig,
+                rows: cache_rows,
+            };
+            if let Ok(json) = serde_json::to_string(&cache_state) {
+                let _ = catalog.set_kv("ag_sum_cache", &json);
+            }
         }
 
         Ok(conv_meta)
@@ -283,6 +307,7 @@ impl AntigravityAdapter {
         catalog: &Catalog,
         conv_meta: &HashMap<String, (Option<String>, Option<String>)>,
         out: &mut Vec<PackEntry>,
+        batch_bytes: &mut usize,
     ) -> Result<(), String> {
         let conv_dir = self.root.join("conversations");
         let Ok(rd) = std::fs::read_dir(&conv_dir) else {
@@ -299,6 +324,9 @@ impl AntigravityAdapter {
         db_paths.sort();
 
         for db_path in db_paths {
+            if batch_full(out, *batch_bytes) {
+                break;
+            }
             let Some(file_name) = db_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -310,6 +338,14 @@ impl AntigravityAdapter {
                 continue;
             };
             if !is_safe_conversation_id(conv_id) {
+                continue;
+            }
+            let raw_db_len = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            if raw_db_len > MAX_CONVERSATION_DB_BYTES {
+                tracing::warn!(
+                    "Skipping {rel_str}: size {raw_db_len} exceeds {} MiB cap",
+                    MAX_CONVERSATION_DB_BYTES / (1024 * 1024)
+                );
                 continue;
             }
 
@@ -356,6 +392,14 @@ impl AntigravityAdapter {
             if payload.is_empty() {
                 continue;
             }
+            if payload.len() as u64 > MAX_CONVERSATION_DB_BYTES {
+                tracing::warn!(
+                    "Skipping {rel_str}: snapshot size {} exceeds {} MiB cap",
+                    payload.len(),
+                    MAX_CONVERSATION_DB_BYTES / (1024 * 1024)
+                );
+                continue;
+            }
             let total_size = payload.len() as u64;
             let full_blake3 = blake3::hash(&payload).to_hex().to_string();
 
@@ -374,6 +418,7 @@ impl AntigravityAdapter {
             let project_id = original_cwd.as_deref().map(normalize_project_id);
             let parent_hash = prev.map(|(_, h, _)| h);
 
+            *batch_bytes += payload.len();
             out.push(PackEntry {
                 agent: AgentKind::Antigravity,
                 session_id: conv_id.to_string(),
@@ -399,6 +444,7 @@ impl AntigravityAdapter {
         catalog: &Catalog,
         conv_meta: &HashMap<String, (Option<String>, Option<String>)>,
         out: &mut Vec<PackEntry>,
+        batch_bytes: &mut usize,
     ) -> Result<(), String> {
         let brain_dir = self.root.join("brain");
         if !brain_dir.is_dir() {
@@ -406,10 +452,13 @@ impl AntigravityAdapter {
         }
 
         let mut files = Vec::new();
-        walk_brain_dir(&brain_dir, &mut files, BRAIN_MAX_DEPTH);
+        walk_brain_dir(&brain_dir, &mut files, BRAIN_MAX_DEPTH, 0, false);
         files.sort();
 
         for path in files {
+            if batch_full(out, *batch_bytes) {
+                break;
+            }
             let Ok(rel) = path.strip_prefix(&self.root) else {
                 continue;
             };
@@ -506,6 +555,7 @@ impl AntigravityAdapter {
                 .unwrap_or((None, None));
             let project_id = original_cwd.as_deref().map(normalize_project_id);
 
+            *batch_bytes += payload.len();
             out.push(PackEntry {
                 agent: AgentKind::Antigravity,
                 session_id: conv_id.to_string(),
@@ -1037,13 +1087,18 @@ impl AgentAdapter for AntigravityAdapter {
 
     fn export_deltas(&self, catalog: &Catalog) -> Result<Vec<PackEntry>, String> {
         let mut entries = Vec::new();
+        let mut batch_bytes = 0usize;
         if !self.root.exists() {
             return Ok(entries);
         }
 
-        let conv_meta = self.export_summary_rows(catalog, &mut entries)?;
-        self.export_conversation_dbs(catalog, &conv_meta, &mut entries)?;
-        self.export_brain_files(catalog, &conv_meta, &mut entries)?;
+        let conv_meta = self.export_summary_rows(catalog, &mut entries, &mut batch_bytes)?;
+        if !batch_full(&entries, batch_bytes) {
+            self.export_conversation_dbs(catalog, &conv_meta, &mut entries, &mut batch_bytes)?;
+        }
+        if !batch_full(&entries, batch_bytes) {
+            self.export_brain_files(catalog, &conv_meta, &mut entries, &mut batch_bytes)?;
+        }
         self.record_proto_presence(catalog);
 
         Ok(entries)
@@ -1440,7 +1495,13 @@ fn fork_file_path(target_path: &Path, short_dev: &str) -> PathBuf {
     }
 }
 
-fn walk_brain_dir(dir: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
+fn walk_brain_dir(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    max_depth: usize,
+    depth: usize,
+    in_sys_gen: bool,
+) {
     if max_depth == 0 {
         return;
     }
@@ -1456,7 +1517,16 @@ fn walk_brain_dir(dir: &Path, out: &mut Vec<PathBuf>, max_depth: usize) {
         }
         let path = entry.path();
         if ft.is_dir() {
-            walk_brain_dir(&path, out, max_depth - 1);
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            // Skip descending into high-noise ephemeral subtrees inside brain/<conversation_id>/.
+            if depth == 1 && (name == "scratch" || name == "browser_sandbox") {
+                continue;
+            }
+            if in_sys_gen && depth == 2 && (name == "steps" || name == "tasks") {
+                continue;
+            }
+            let next_sys_gen = in_sys_gen || (depth == 1 && name == ".system_generated");
+            walk_brain_dir(&path, out, max_depth - 1, depth + 1, next_sys_gen);
         } else if ft.is_file() {
             out.push(path);
         }
@@ -2269,5 +2339,53 @@ mod tests {
         assert!(res_no_conv.detected);
         assert!(!res_no_conv.compatible);
         assert!(!res_no_conv.write_enabled);
+    }
+
+    #[test]
+    fn export_batches_cap_entries_and_skips_ephemeral_brain_dirs() {
+        let fx = TestFixture::new("batchcap");
+        let conv = fx.root_a.join("brain").join("c1");
+        let sys_logs = conv.join(".system_generated").join("logs");
+        let sys_steps = conv.join(".system_generated").join("steps").join("1");
+        let sys_tasks = conv.join(".system_generated").join("tasks");
+        let scratch = conv.join("scratch").join("chrome-profile");
+        let sandbox = conv.join("browser_sandbox");
+        for d in [&sys_logs, &sys_steps, &sys_tasks, &scratch, &sandbox] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Ephemeral files that must never be exported.
+        std::fs::write(sys_logs.join("transcript_full.jsonl"), "verbose").unwrap();
+        std::fs::write(sys_steps.join("output.txt"), "dump").unwrap();
+        std::fs::write(sys_tasks.join("task.log"), "log").unwrap();
+        std::fs::write(scratch.join("model.tflite"), "bin").unwrap();
+        std::fs::write(sandbox.join("page.html"), "html").unwrap();
+
+        // 55 legitimate brain artifacts -> must split into 48 + 7 across two cycles.
+        for i in 0..55 {
+            std::fs::write(conv.join(format!("note-{i:02}.md")), format!("note {i}")).unwrap();
+        }
+        std::fs::write(sys_logs.join("transcript.jsonl"), "{\"ok\":true}\n").unwrap();
+
+        let adapter = AntigravityAdapter::new(fx.root_a.clone());
+        let cat = Catalog::open(&fx.home_a).unwrap();
+
+        let batch1 = adapter.export_deltas(&cat).unwrap();
+        assert_eq!(batch1.len(), MAX_EXPORT_ENTRIES);
+        for e in &batch1 {
+            assert!(!e.rel_path.contains("/scratch/"));
+            assert!(!e.rel_path.contains("/browser_sandbox/"));
+            assert!(!e.rel_path.contains("/.system_generated/steps/"));
+            assert!(!e.rel_path.contains("/.system_generated/tasks/"));
+            assert!(!e.rel_path.ends_with("transcript_full.jsonl"));
+            commit_offset(&cat, e);
+        }
+
+        let batch2 = adapter.export_deltas(&cat).unwrap();
+        assert_eq!(batch2.len(), 8); // 7 remaining notes + transcript.jsonl
+        for e in &batch2 {
+            commit_offset(&cat, e);
+        }
+
+        assert!(adapter.export_deltas(&cat).unwrap().is_empty());
     }
 }
