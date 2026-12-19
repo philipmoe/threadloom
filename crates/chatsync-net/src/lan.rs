@@ -1,3 +1,4 @@
+use crate::pairing::{read_pair_body, PairWireMsg, PAIR_MAGIC};
 use chatsync_core::VaultKey;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -233,26 +234,36 @@ pub fn spawn_lan_discovery(
     });
 }
 
-/// Start encrypted direct Wi-Fi TCP listener accepting incoming packs from paired peers.
+/// Start encrypted direct Wi-Fi TCP listener accepting incoming packs from paired peers
+/// as well as X25519 pairing handshakes (distinguished by `PAIR_MAGIC`).
 pub async fn spawn_lan_server(
     port: u16,
     vault_key: Arc<RwLock<Arc<VaultKey>>>,
     inbound_tx: mpsc::UnboundedSender<(String, String, Vec<u8>)>,
+    pair_tx: mpsc::UnboundedSender<(SocketAddr, PairWireMsg, TcpStream)>,
 ) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     let actual_port = listener.local_addr()?.port();
     tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok((mut stream, peer_addr)) = listener.accept().await else {
                 continue;
             };
             let key_handle = Arc::clone(&vault_key);
             let tx = inbound_tx.clone();
+            let ptx = pair_tx.clone();
             tokio::spawn(async move {
-                let key = Arc::clone(&*key_handle.read().await);
-                let Ok(len) = stream.read_u32().await else {
+                let Ok(len_or_magic) = stream.read_u32().await else {
                     return;
                 };
+                if len_or_magic == PAIR_MAGIC {
+                    if let Ok(msg) = read_pair_body(&mut stream).await {
+                        let _ = ptx.send((peer_addr, msg, stream));
+                    }
+                    return;
+                }
+                let len = len_or_magic;
+                let key = Arc::clone(&*key_handle.read().await);
                 if len == 0 || len > 128 * 1024 * 1024 {
                     return;
                 }

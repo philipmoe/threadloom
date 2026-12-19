@@ -9,14 +9,16 @@ use chatsync_core::config::{save_config, Config, SyncMode};
 use chatsync_core::denylist::is_denylisted;
 use chatsync_core::secrets::{load_cloud_secret, save_vault_key, store_cloud_secret};
 use chatsync_core::{
-    AgentKind, AgentStatus, Catalog, DaemonSnapshot, IpcCommand, IpcResponse, PeerInfo,
-    PendingImportRecord, RollbackStore, SchemaCheckResult, TrayHealth, UpdateState,
-    UpdateStatusSnapshot, VaultKey, WorkaroundCard,
+    AgentKind, AgentStatus, Catalog, DaemonSnapshot, IpcCommand, IpcResponse, PairingPromptKind,
+    PairingPromptSnapshot, PeerInfo, PendingImportRecord, RollbackStore, SchemaCheckResult,
+    TrayHealth, UpdateState, UpdateStatusSnapshot, VaultKey, WorkaroundCard,
 };
 use chatsync_net::{
-    choose_route, is_writable_installer_dir, send_pack_lan, spawn_installer_update,
-    spawn_lan_discovery, spawn_lan_server, DiscoveredPeer, GetObjectResult, LocalHubMailbox,
-    ReleaseInfo, RouteDecision, S3MailboxClient, UpdateCheckOutcome, UpdateClient,
+    choose_route, is_writable_installer_dir, open_vault_key_for_pair, pair_connect_and_send,
+    seal_accept_proof, seal_vault_key_for_pair, send_pack_lan, spawn_installer_update,
+    spawn_lan_discovery, spawn_lan_server, verify_accept_proof, write_pair_frame, DiscoveredPeer,
+    EphemeralPairKey, GetObjectResult, LocalHubMailbox, PairWireMsg, ReleaseInfo, RouteDecision,
+    S3MailboxClient, UpdateCheckOutcome, UpdateClient,
 };
 use chatsync_power::{is_on_battery, spawn_power_listener, DebouncePolicy, PowerEvent};
 use chrono::{DateTime, Utc};
@@ -312,6 +314,13 @@ struct EngineState {
     update_status: UpdateStatusSnapshot,
     available_release: Option<ReleaseInfo>,
     update_in_progress: bool,
+    active_pair: Option<ActivePairSession>,
+}
+
+struct ActivePairSession {
+    prompt: PairingPromptSnapshot,
+    session_key: Option<VaultKey>,
+    peer_tcp_addr: std::net::SocketAddr,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,6 +344,8 @@ pub struct Engine {
     update_rx: Mutex<Option<mpsc::UnboundedReceiver<UpdateTrigger>>>,
     shutdown_handle: Mutex<Option<Arc<tokio::sync::Notify>>>,
     on_snapshot_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    open_ui_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    lan_tcp_port: Mutex<u16>,
     can_auto_install: bool,
 }
 
@@ -409,15 +420,31 @@ impl Engine {
                 },
                 available_release: None,
                 update_in_progress: false,
+                active_pair: None,
             }),
             sync_trigger: sync_tx,
             update_trigger: update_tx,
             update_rx: Mutex::new(Some(update_rx)),
             shutdown_handle: Mutex::new(None),
             on_snapshot_cb: Mutex::new(None),
+            open_ui_cb: Mutex::new(None),
+            lan_tcp_port: Mutex::new(0),
             can_auto_install,
         });
         Ok((eng, sync_rx))
+    }
+
+    pub fn set_open_ui_cb<F>(&self, cb: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.open_ui_cb.lock().unwrap() = Some(Box::new(cb));
+    }
+
+    fn open_ui(&self) {
+        if let Some(cb) = self.open_ui_cb.lock().unwrap().as_ref() {
+            cb();
+        }
     }
 
     pub fn set_shutdown_handle(&self, notify: Arc<tokio::sync::Notify>) {
@@ -466,21 +493,25 @@ impl Engine {
 
         // 1. Direct Wi-Fi LAN listener & multicast/broadcast discovery (hot-swappable Vault Key).
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<(String, String, Vec<u8>)>();
+        let (pair_tx, mut pair_rx) =
+            mpsc::unbounded_channel::<(std::net::SocketAddr, PairWireMsg, tokio::net::TcpStream)>();
         let bound_port = match spawn_lan_server(
             lan_port,
             Arc::clone(&self.lan_vault_key),
             inbound_tx.clone(),
+            pair_tx.clone(),
         )
         .await
         {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("Could not bind LAN port {lan_port}: {e}; trying ephemeral port");
-                spawn_lan_server(0, Arc::clone(&self.lan_vault_key), inbound_tx)
+                spawn_lan_server(0, Arc::clone(&self.lan_vault_key), inbound_tx, pair_tx)
                     .await
                     .unwrap_or(lan_port)
             }
         };
+        *self.lan_tcp_port.lock().unwrap() = bound_port;
         let eng_notify = Arc::clone(self);
         spawn_lan_discovery(
             device_id,
@@ -490,6 +521,19 @@ impl Engine {
             Arc::clone(&self.peers),
             Arc::new(move || eng_notify.notify_ui()),
         );
+
+        // Handle 1-click X25519 LAN pairing handshakes (pops full-app prompt on receiving PC!).
+        {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                while let Some((src_addr, msg, stream)) = pair_rx.recv().await {
+                    let eng_task = Arc::clone(&eng);
+                    tokio::spawn(async move {
+                        eng_task.handle_incoming_pair_msg(src_addr, msg, stream).await;
+                    });
+                }
+            });
+        }
 
         // Process inbound direct Wi-Fi packs instantly (<100 ms latency!).
         {
@@ -1836,6 +1880,14 @@ impl Engine {
 
         let snapshot_cfg = st.config.clone();
         let update_snap = st.update_status.clone();
+        let pairing_prompt = st.active_pair.as_ref().and_then(|sess| {
+            if let Some(exp) = sess.prompt.expires_at {
+                if Utc::now() > exp {
+                    return None;
+                }
+            }
+            Some(sess.prompt.clone())
+        });
         DaemonSnapshot {
             app_version: APP_VERSION.to_string(),
             config: snapshot_cfg,
@@ -1854,10 +1906,11 @@ impl Engine {
             path_mappings,
             workarounds,
             update: update_snap,
+            pairing_prompt,
         }
     }
 
-    pub async fn handle_command(&self, cmd: IpcCommand) -> IpcResponse {
+    pub async fn handle_command(self: &Arc<Self>, cmd: IpcCommand) -> IpcResponse {
         match cmd {
             IpcCommand::GetSnapshot => IpcResponse {
                 ok: true,
@@ -2229,12 +2282,524 @@ impl Engine {
                     }
                 }
             }
+            IpcCommand::InitiateLanPair { device_id } => {
+                let peer_opt = self.peers.read().await.get(&device_id).cloned();
+                let Some(peer) = peer_opt else {
+                    return IpcResponse {
+                        ok: false,
+                        message: "PC is no longer detected on the local network.".into(),
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    };
+                };
+                let (self_id, self_name) = {
+                    let st = self.state.read().await;
+                    (st.config.device_id.clone(), st.config.device_name.clone())
+                };
+                let self_port = *self.lan_tcp_port.lock().unwrap();
+                let req_id = Uuid::new_v4().to_string();
+                let peer_name = peer.device_name.clone();
+                let peer_addr = peer.addr;
+                let eph = match EphemeralPairKey::generate() {
+                    Ok(k) => k,
+                    Err(e) => {
+                        return IpcResponse {
+                            ok: false,
+                            message: e,
+                            snapshot: Some(self.build_snapshot().await),
+                            pairing_code: None,
+                        };
+                    }
+                };
+                let pub_hex = eph.pub_key_hex();
+                {
+                    let mut st = self.state.write().await;
+                    st.active_pair = Some(ActivePairSession {
+                        prompt: PairingPromptSnapshot {
+                            kind: PairingPromptKind::OutgoingWaiting,
+                            request_id: req_id.clone(),
+                            peer_device_id: peer.device_id.clone(),
+                            peer_device_name: peer_name.clone(),
+                            peer_addr: peer_addr.to_string(),
+                            sas_code: "…".into(),
+                            message: format!("Connecting to {peer_name}…"),
+                            expires_at: Some(Utc::now() + chrono::Duration::seconds(60)),
+                        },
+                        session_key: None,
+                        peer_tcp_addr: peer_addr,
+                    });
+                }
+                self.notify_ui();
+
+                let eng = Arc::clone(self);
+                let peer_dev_id = peer.device_id.clone();
+                let req_id_bg = req_id.clone();
+                let peer_name_bg = peer_name.clone();
+                tokio::spawn(async move {
+                    let peer_name = peer_name_bg;
+                    let msg = PairWireMsg::Request {
+                        request_id: req_id_bg.clone(),
+                        device_id: self_id,
+                        device_name: self_name,
+                        tcp_port: self_port,
+                        pub_key_hex: pub_hex,
+                    };
+                    match pair_connect_and_send(peer_addr, &msg, true).await {
+                        Ok(Some(PairWireMsg::Challenge {
+                            request_id,
+                            pub_key_hex: peer_pub,
+                        })) if request_id == req_id_bg => {
+                            match eph.agree(&peer_pub) {
+                                Ok((session_key, sas_code)) => {
+                                    let mut st = eng.state.write().await;
+                                    if let Some(sess) = st.active_pair.as_mut() {
+                                        if sess.prompt.request_id == req_id_bg {
+                                            sess.session_key = Some(session_key);
+                                            sess.prompt.sas_code = sas_code;
+                                            sess.prompt.message = format!(
+                                                "Waiting for {peer_name} to accept the pairing popup…"
+                                            );
+                                            sess.prompt.expires_at =
+                                                Some(Utc::now() + chrono::Duration::seconds(60));
+                                        }
+                                    }
+                                    drop(st);
+                                    eng.notify_ui();
+                                }
+                                Err(e) => eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, e).await,
+                            }
+                        }
+                        Ok(Some(PairWireMsg::Busy { message, .. })) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, message).await;
+                        }
+                        Ok(_) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, "Unexpected pairing reply.".into()).await;
+                        }
+                        Err(e) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, e).await;
+                        }
+                    }
+                });
+                IpcResponse {
+                    ok: true,
+                    message: format!("Sent pairing request to {peer_name}…"),
+                    snapshot: Some(self.build_snapshot().await),
+                    pairing_code: None,
+                }
+            }
+            IpcCommand::RespondLanPair { request_id, accept } => {
+                let sess_opt = {
+                    let st = self.state.read().await;
+                    st.active_pair.as_ref().and_then(|s| {
+                        if s.prompt.request_id == request_id {
+                            Some((
+                                s.prompt.kind,
+                                s.prompt.peer_device_id.clone(),
+                                s.prompt.peer_device_name.clone(),
+                                s.peer_tcp_addr,
+                                s.session_key.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let Some((kind, peer_dev_id, peer_name, peer_addr, session_key_opt)) = sess_opt
+                else {
+                    return IpcResponse {
+                        ok: false,
+                        message: "Pairing request expired or no longer active.".into(),
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    };
+                };
+
+                if !accept || kind == PairingPromptKind::OutgoingWaiting {
+                    self.state.write().await.active_pair = None;
+                    self.notify_ui();
+                    tokio::spawn(async move {
+                        let _ = pair_connect_and_send(
+                            peer_addr,
+                            &PairWireMsg::Decline { request_id },
+                            false,
+                        )
+                        .await;
+                    });
+                    return IpcResponse {
+                        ok: true,
+                        message: if kind == PairingPromptKind::OutgoingWaiting {
+                            "Pairing cancelled.".into()
+                        } else {
+                            format!("Declined pairing request from {peer_name}.")
+                        },
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    };
+                }
+
+                let Some(session_key) = session_key_opt else {
+                    return IpcResponse {
+                        ok: false,
+                        message: "Missing pairing session key.".into(),
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    };
+                };
+                let proof = match seal_accept_proof(&session_key, &request_id) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return IpcResponse {
+                            ok: false,
+                            message: e,
+                            snapshot: Some(self.build_snapshot().await),
+                            pairing_code: None,
+                        };
+                    }
+                };
+                {
+                    let mut st = self.state.write().await;
+                    if let Some(s) = st.active_pair.as_mut() {
+                        s.prompt.message = format!("Completing secure pairing with {peer_name}…");
+                    }
+                }
+                self.notify_ui();
+
+                let eng = Arc::clone(self);
+                let req_id_bg = request_id.clone();
+                let peer_name_bg = peer_name.clone();
+                tokio::spawn(async move {
+                    let peer_name = peer_name_bg;
+                    let msg = PairWireMsg::Accept {
+                        request_id: req_id_bg.clone(),
+                        auth_blob: proof,
+                    };
+                    match pair_connect_and_send(peer_addr, &msg, true).await {
+                        Ok(Some(PairWireMsg::KeyTransfer {
+                            request_id,
+                            sealed_vault_key,
+                        })) if request_id == req_id_bg => {
+                            match open_vault_key_for_pair(&session_key, &req_id_bg, &sealed_vault_key) {
+                                Ok(new_vault_key) => {
+                                    if let Err(e) = save_vault_key(&eng.home_key_id(), &new_vault_key) {
+                                        eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, format!("Keyring save failed: {e}")).await;
+                                        return;
+                                    }
+                                    let new_arc = Arc::new(new_vault_key);
+                                    *eng.lan_vault_key.write().await = Arc::clone(&new_arc);
+                                    {
+                                        let mut peers_g = eng.peers.write().await;
+                                        for p in peers_g.values_mut() {
+                                            p.paired = false;
+                                        }
+                                    }
+                                    {
+                                        let mut st = eng.state.write().await;
+                                        st.vault_key = new_arc;
+                                        st.peer_head_etags.clear();
+                                        st.known_cloud_peers.clear();
+                                        st.active_pair = Some(ActivePairSession {
+                                            prompt: PairingPromptSnapshot {
+                                                kind: PairingPromptKind::Completed,
+                                                request_id: req_id_bg.clone(),
+                                                peer_device_id: peer_dev_id,
+                                                peer_device_name: peer_name.clone(),
+                                                peer_addr: peer_addr.to_string(),
+                                                sas_code: String::new(),
+                                                message: format!("Connected & paired with {peer_name}! Wi-Fi sync activates in seconds."),
+                                                expires_at: Some(Utc::now() + chrono::Duration::seconds(5)),
+                                            },
+                                            session_key: None,
+                                            peer_tcp_addr: peer_addr,
+                                        });
+                                    }
+                                    eng.notify_ui();
+                                }
+                                Err(e) => eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, e).await,
+                            }
+                        }
+                        Ok(Some(PairWireMsg::Done { ok: false, message, .. })) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, message).await;
+                        }
+                        Ok(_) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, "Unexpected response while finishing pairing.".into()).await;
+                        }
+                        Err(e) => {
+                            eng.set_pair_error(&req_id_bg, &peer_dev_id, &peer_name, peer_addr, e).await;
+                        }
+                    }
+                });
+                IpcResponse {
+                    ok: true,
+                    message: format!("Accepted pairing request from {peer_name}…"),
+                    snapshot: Some(self.build_snapshot().await),
+                    pairing_code: None,
+                }
+            }
+            IpcCommand::DismissPairingPrompt => {
+                self.state.write().await.active_pair = None;
+                self.notify_ui();
+                IpcResponse {
+                    ok: true,
+                    message: "ok".into(),
+                    snapshot: Some(self.build_snapshot().await),
+                    pairing_code: None,
+                }
+            }
             IpcCommand::Quit => IpcResponse {
                 ok: true,
                 message: "Shutting down chatsync".into(),
                 snapshot: None,
                 pairing_code: None,
             },
+        }
+    }
+
+    async fn set_pair_error(
+        &self,
+        request_id: &str,
+        peer_device_id: &str,
+        peer_name: &str,
+        peer_addr: std::net::SocketAddr,
+        message: String,
+    ) {
+        let mut st = self.state.write().await;
+        st.active_pair = Some(ActivePairSession {
+            prompt: PairingPromptSnapshot {
+                kind: PairingPromptKind::Error,
+                request_id: request_id.to_string(),
+                peer_device_id: peer_device_id.to_string(),
+                peer_device_name: peer_name.to_string(),
+                peer_addr: peer_addr.to_string(),
+                sas_code: String::new(),
+                message,
+                expires_at: Some(Utc::now() + chrono::Duration::seconds(15)),
+            },
+            session_key: None,
+            peer_tcp_addr: peer_addr,
+        });
+        drop(st);
+        self.notify_ui();
+    }
+
+    async fn handle_incoming_pair_msg(
+        &self,
+        src_addr: std::net::SocketAddr,
+        msg: PairWireMsg,
+        mut stream: tokio::net::TcpStream,
+    ) {
+        match msg {
+            PairWireMsg::Request {
+                request_id,
+                device_id,
+                device_name,
+                tcp_port,
+                pub_key_hex,
+            } => {
+                let busy = {
+                    let st = self.state.read().await;
+                    st.active_pair.as_ref().map_or(false, |s| {
+                        matches!(
+                            s.prompt.kind,
+                            PairingPromptKind::IncomingRequest | PairingPromptKind::OutgoingWaiting
+                        ) && s
+                            .prompt
+                            .expires_at
+                            .map_or(false, |exp| Utc::now() < exp)
+                    })
+                };
+                if busy {
+                    let _ = write_pair_frame(
+                        &mut stream,
+                        &PairWireMsg::Busy {
+                            request_id,
+                            message: "That PC already has an active pairing popup open.".into(),
+                        },
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                let eph = match EphemeralPairKey::generate() {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = write_pair_frame(
+                            &mut stream,
+                            &PairWireMsg::Busy {
+                                request_id,
+                                message: e,
+                            },
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let pub_b_hex = eph.pub_key_hex();
+                let (session_key, sas_code) = match eph.agree(&pub_key_hex) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = write_pair_frame(
+                            &mut stream,
+                            &PairWireMsg::Busy {
+                                request_id,
+                                message: e,
+                            },
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let peer_tcp_addr = std::net::SocketAddr::new(src_addr.ip(), tcp_port);
+                let clean_name: String = device_name.trim().chars().take(64).collect();
+                {
+                    let mut st = self.state.write().await;
+                    st.active_pair = Some(ActivePairSession {
+                        prompt: PairingPromptSnapshot {
+                            kind: PairingPromptKind::IncomingRequest,
+                            request_id: request_id.clone(),
+                            peer_device_id: device_id,
+                            peer_device_name: clean_name.clone(),
+                            peer_addr: peer_tcp_addr.to_string(),
+                            sas_code,
+                            message: format!("{clean_name} is trying to pair with this PC."),
+                            expires_at: Some(Utc::now() + chrono::Duration::seconds(60)),
+                        },
+                        session_key: Some(session_key),
+                        peer_tcp_addr,
+                    });
+                }
+                let _ = write_pair_frame(
+                    &mut stream,
+                    &PairWireMsg::Challenge {
+                        request_id,
+                        pub_key_hex: pub_b_hex,
+                    },
+                    false,
+                )
+                .await;
+                self.notify_ui();
+                // Immediately pop open the Dashboard so the user sees the full-app popup!
+                self.open_ui();
+            }
+            PairWireMsg::Accept {
+                request_id,
+                auth_blob,
+            } => {
+                let verified = {
+                    let st = self.state.read().await;
+                    match &st.active_pair {
+                        Some(s)
+                            if s.prompt.kind == PairingPromptKind::OutgoingWaiting
+                                && s.prompt.request_id == request_id
+                                && s.prompt.expires_at.map_or(true, |exp| Utc::now() < exp) =>
+                        {
+                            s.session_key.as_ref().and_then(|sk| {
+                                if verify_accept_proof(sk, &request_id, &auth_blob) {
+                                    Some((
+                                        sk.clone(),
+                                        Arc::clone(&st.vault_key),
+                                        s.prompt.peer_device_id.clone(),
+                                        s.prompt.peer_device_name.clone(),
+                                        s.peer_tcp_addr,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((session_key, vault_key, peer_dev_id, peer_name, peer_addr)) = verified
+                else {
+                    let _ = write_pair_frame(
+                        &mut stream,
+                        &PairWireMsg::Done {
+                            request_id,
+                            ok: false,
+                            message: "Pairing session expired or authentication failed.".into(),
+                        },
+                        false,
+                    )
+                    .await;
+                    return;
+                };
+                match seal_vault_key_for_pair(&session_key, &request_id, &vault_key) {
+                    Ok(sealed_vault_key) => {
+                        let _ = write_pair_frame(
+                            &mut stream,
+                            &PairWireMsg::KeyTransfer {
+                                request_id: request_id.clone(),
+                                sealed_vault_key,
+                            },
+                            false,
+                        )
+                        .await;
+                        let mut st = self.state.write().await;
+                        st.active_pair = Some(ActivePairSession {
+                            prompt: PairingPromptSnapshot {
+                                kind: PairingPromptKind::Completed,
+                                request_id,
+                                peer_device_id: peer_dev_id,
+                                peer_device_name: peer_name.clone(),
+                                peer_addr: peer_addr.to_string(),
+                                sas_code: String::new(),
+                                message: format!("Connected & paired with {peer_name}! Wi-Fi sync activates in seconds."),
+                                expires_at: Some(Utc::now() + chrono::Duration::seconds(5)),
+                            },
+                            session_key: None,
+                            peer_tcp_addr: peer_addr,
+                        });
+                        drop(st);
+                        self.notify_ui();
+                    }
+                    Err(e) => {
+                        let _ = write_pair_frame(
+                            &mut stream,
+                            &PairWireMsg::Done {
+                                request_id,
+                                ok: false,
+                                message: e,
+                            },
+                            false,
+                        )
+                        .await;
+                    }
+                }
+            }
+            PairWireMsg::Decline { request_id } => {
+                let mut changed = false;
+                {
+                    let mut st = self.state.write().await;
+                    if let Some(s) = &st.active_pair {
+                        if s.prompt.request_id == request_id {
+                            let peer_name = s.prompt.peer_device_name.clone();
+                            let peer_dev_id = s.prompt.peer_device_id.clone();
+                            let peer_addr = s.peer_tcp_addr;
+                            st.active_pair = Some(ActivePairSession {
+                                prompt: PairingPromptSnapshot {
+                                    kind: PairingPromptKind::Declined,
+                                    request_id,
+                                    peer_device_id: peer_dev_id,
+                                    peer_device_name: peer_name.clone(),
+                                    peer_addr: peer_addr.to_string(),
+                                    sas_code: String::new(),
+                                    message: format!("{peer_name} declined or cancelled pairing."),
+                                    expires_at: Some(Utc::now() + chrono::Duration::seconds(8)),
+                                },
+                                session_key: None,
+                                peer_tcp_addr: peer_addr,
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.notify_ui();
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -1,8 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use chatsync_core::{
-    chatsync_home, AgentKind, CloudProvider, DaemonSnapshot, IpcCommand, IpcResponse, SyncMode,
-    UpdateState,
+    chatsync_home, AgentKind, CloudProvider, DaemonSnapshot, IpcCommand, IpcResponse,
+    PairingPromptKind, PairingPromptSnapshot, SyncMode, UpdateState,
 };
 use eframe::egui;
 use serde::Deserialize;
@@ -78,6 +78,7 @@ struct DashboardApp {
     map_local_path: String,
     daemon_spawned_at: Option<Instant>,
     connection_banner: bool,
+    last_attention_req_id: Option<String>,
 }
 
 fn try_spawn_sibling_daemon() -> bool {
@@ -125,6 +126,7 @@ impl DashboardApp {
             map_local_path: String::new(),
             daemon_spawned_at: None,
             connection_banner: false,
+            last_attention_req_id: None,
         };
         app.refresh();
         if app.snap.is_none() && try_spawn_sibling_daemon() {
@@ -200,9 +202,10 @@ impl DashboardApp {
 
 impl eframe::App for DashboardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Poll quickly only during initial daemon startup, then gently every 2s while open.
-        let interval = if self.daemon_spawned_at.is_some() {
-            Duration::from_millis(350)
+        // Poll quickly during initial startup or an active pairing popup, else gently every 2s.
+        let pairing_active = self.snap.as_ref().and_then(|s| s.pairing_prompt.as_ref()).is_some();
+        let interval = if self.daemon_spawned_at.is_some() || pairing_active {
+            Duration::from_millis(300)
         } else {
             Duration::from_secs(2)
         };
@@ -210,6 +213,20 @@ impl eframe::App for DashboardApp {
             self.refresh();
         }
         ctx.request_repaint_after(interval);
+
+        // Draw full-app pairing modal overlay on top of everything when active!
+        if let Some(prompt) = self.snap.as_ref().and_then(|s| s.pairing_prompt.clone()) {
+            if prompt.kind == PairingPromptKind::IncomingRequest
+                && self.last_attention_req_id.as_deref() != Some(prompt.request_id.as_str())
+            {
+                self.last_attention_req_id = Some(prompt.request_id.clone());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+            }
+            self.draw_pairing_modal(ctx, &prompt);
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -416,8 +433,10 @@ impl DashboardApp {
                                         .weak(),
                                 );
                             }
-                            if ui.small_button("Pair…").clicked() {
-                                self.tab = Tab::RoutingAndR2;
+                            if ui.small_button("Connect / Pair").clicked() {
+                                self.exec(IpcCommand::InitiateLanPair {
+                                    device_id: p.device_id.clone(),
+                                });
                             }
                         }
                     });
@@ -813,6 +832,188 @@ impl DashboardApp {
             });
             ui.add_space(4.0);
         }
+    }
+
+    fn draw_pairing_modal(&mut self, ctx: &egui::Context, prompt: &PairingPromptSnapshot) {
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("pairing_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(8, 12, 22, 232),
+                );
+            });
+
+        egui::Area::new(egui::Id::new("pairing_modal_card"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let accent = match prompt.kind {
+                    PairingPromptKind::IncomingRequest => egui::Color32::from_rgb(6, 182, 212),
+                    PairingPromptKind::OutgoingWaiting => egui::Color32::from_rgb(59, 130, 246),
+                    PairingPromptKind::Completed => egui::Color32::from_rgb(34, 197, 94),
+                    PairingPromptKind::Declined | PairingPromptKind::Error => {
+                        egui::Color32::from_rgb(239, 68, 68)
+                    }
+                };
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(18, 25, 40))
+                    .stroke(egui::Stroke::new(2.5_f32, accent))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(32))
+                    .show(ui, |ui| {
+                        ui.set_min_width(480.0);
+                        ui.set_max_width(560.0);
+                        ui.vertical_centered(|ui| {
+                            let headline = match prompt.kind {
+                                PairingPromptKind::IncomingRequest => "CONNECT TO THIS PC?",
+                                PairingPromptKind::OutgoingWaiting => "PAIRING REQUEST SENT",
+                                PairingPromptKind::Completed => "PAIRED & CONNECTED!",
+                                PairingPromptKind::Declined => "PAIRING CANCELLED",
+                                PairingPromptKind::Error => "PAIRING FAILED",
+                            };
+                            ui.label(
+                                egui::RichText::new(headline)
+                                    .size(28.0)
+                                    .strong()
+                                    .color(accent),
+                            );
+                            ui.add_space(10.0);
+                            let sub = match prompt.kind {
+                                PairingPromptKind::IncomingRequest => {
+                                    format!(
+                                        "{} ({}) is trying to pair with this PC!",
+                                        prompt.peer_device_name, prompt.peer_addr
+                                    )
+                                }
+                                _ => prompt.message.clone(),
+                            };
+                            ui.label(
+                                egui::RichText::new(sub)
+                                    .size(16.0)
+                                    .color(egui::Color32::WHITE),
+                            );
+
+                            if !prompt.sas_code.is_empty()
+                                && matches!(
+                                    prompt.kind,
+                                    PairingPromptKind::IncomingRequest
+                                        | PairingPromptKind::OutgoingWaiting
+                                )
+                            {
+                                ui.add_space(18.0);
+                                ui.label(
+                                    egui::RichText::new("Verify this code matches on both screens:")
+                                        .small()
+                                        .weak(),
+                                );
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgb(10, 15, 28))
+                                    .stroke(egui::Stroke::new(1.0_f32, accent))
+                                    .corner_radius(10.0)
+                                    .inner_margin(egui::Margin::symmetric(28, 12))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&prompt.sas_code)
+                                                .size(36.0)
+                                                .monospace()
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        );
+                                    });
+                            }
+
+                            if let Some(exp) = prompt.expires_at {
+                                if matches!(
+                                    prompt.kind,
+                                    PairingPromptKind::IncomingRequest
+                                        | PairingPromptKind::OutgoingWaiting
+                                ) {
+                                    let secs = (exp - chrono::Utc::now()).num_seconds().max(0);
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Expires in {secs}s"))
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                            }
+
+                            ui.add_space(22.0);
+                            ui.horizontal(|ui| {
+                                let spacing = 16.0;
+                                ui.spacing_mut().item_spacing.x = spacing;
+                                match prompt.kind {
+                                    PairingPromptKind::IncomingRequest => {
+                                        let accept_btn = egui::Button::new(
+                                            egui::RichText::new("  ACCEPT & PAIR  ")
+                                                .size(16.0)
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(22, 163, 74))
+                                        .min_size(egui::vec2(180.0, 44.0));
+                                        if ui.add(accept_btn).clicked() {
+                                            self.exec(IpcCommand::RespondLanPair {
+                                                request_id: prompt.request_id.clone(),
+                                                accept: true,
+                                            });
+                                        }
+                                        let decline_btn = egui::Button::new(
+                                            egui::RichText::new("  DECLINE  ")
+                                                .size(16.0)
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(185, 28, 28))
+                                        .min_size(egui::vec2(140.0, 44.0));
+                                        if ui.add(decline_btn).clicked() {
+                                            self.exec(IpcCommand::RespondLanPair {
+                                                request_id: prompt.request_id.clone(),
+                                                accept: false,
+                                            });
+                                        }
+                                    }
+                                    PairingPromptKind::OutgoingWaiting => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Cancel").size(15.0),
+                                                )
+                                                .min_size(egui::vec2(140.0, 40.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.exec(IpcCommand::RespondLanPair {
+                                                request_id: prompt.request_id.clone(),
+                                                accept: false,
+                                            });
+                                        }
+                                    }
+                                    PairingPromptKind::Completed
+                                    | PairingPromptKind::Declined
+                                    | PairingPromptKind::Error => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("OK").size(15.0),
+                                                )
+                                                .min_size(egui::vec2(120.0, 40.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.exec(IpcCommand::DismissPairingPrompt);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
     }
 }
 

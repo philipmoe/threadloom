@@ -196,6 +196,28 @@ pub struct UpdateStatusSnapshot {
     pub can_auto_install: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingPromptKind {
+    IncomingRequest,
+    OutgoingWaiting,
+    Completed,
+    Declined,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingPromptSnapshot {
+    pub kind: PairingPromptKind,
+    pub request_id: String,
+    pub peer_device_id: String,
+    pub peer_device_name: String,
+    pub peer_addr: String,
+    pub sas_code: String,
+    pub message: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     #[serde(default)]
@@ -217,6 +239,8 @@ pub struct DaemonSnapshot {
     pub workarounds: Vec<WorkaroundCard>,
     #[serde(default)]
     pub update: UpdateStatusSnapshot,
+    #[serde(default)]
+    pub pairing_prompt: Option<PairingPromptSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +270,9 @@ pub enum IpcCommand {
     SetLanHubDir { path: Option<String> },
     ExportPairingCode,
     ImportPairingCode { code: String },
+    InitiateLanPair { device_id: String },
+    RespondLanPair { request_id: String, accept: bool },
+    DismissPairingPrompt,
     RaiseClaudeRetention { days: u32 },
     TestCloudConnection,
     SetAutoUpdate { enabled: bool },

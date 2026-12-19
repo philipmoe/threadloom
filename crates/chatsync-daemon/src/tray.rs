@@ -343,7 +343,18 @@ fn format_r2_line(snap: &chatsync_core::DaemonSnapshot) -> String {
 
 #[cfg(windows)]
 fn format_tooltip(snap: &chatsync_core::DaemonSnapshot) -> String {
-    let mut tip = format!("chatsync · {}", snap.active_route);
+    if let Some(pp) = &snap.pairing_prompt {
+        if pp.kind == chatsync_core::PairingPromptKind::IncomingRequest {
+            return format!(
+                "threadloom · PAIR REQUEST from {}! Open Dashboard.",
+                pp.peer_device_name
+            )
+            .chars()
+            .take(120)
+            .collect();
+        }
+    }
+    let mut tip = format!("threadloom v{} · {}", snap.app_version, snap.active_route);
     if !snap.pending_imports.is_empty() {
         tip.push_str(&format!(" · {} pending", snap.pending_imports.len()));
     }

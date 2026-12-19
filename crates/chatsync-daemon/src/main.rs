@@ -133,6 +133,11 @@ fn main() -> anyhow::Result<()> {
     let (engine, sync_rx) = engine::Engine::new(home.clone(), config, vault_key, eco_qos)?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
     engine.set_shutdown_handle(Arc::clone(&shutdown));
+    if !cli.headless {
+        engine.set_open_ui_cb(|| {
+            tray::launch_dashboard_subprocess();
+        });
+    }
     let shutdown_clone = Arc::clone(&shutdown);
 
     let rt_handle = rt.handle().clone();
