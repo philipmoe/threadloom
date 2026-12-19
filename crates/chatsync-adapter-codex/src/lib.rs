@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
-use std::process::Command;
+use chatsync_core::hidden_command;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 use uuid::Uuid;
@@ -938,7 +938,7 @@ impl AgentAdapter for CodexAdapter {
     fn is_app_running(&self) -> bool {
         #[cfg(windows)]
         {
-            if let Ok(out) = Command::new("tasklist")
+            if let Ok(out) = hidden_command("tasklist")
                 .args(["/FI", "IMAGENAME eq codex.exe", "/NH"])
                 .output()
             {

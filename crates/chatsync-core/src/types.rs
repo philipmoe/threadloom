@@ -165,8 +165,33 @@ pub struct WorkaroundCard {
     pub workaround: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateStatusSnapshot {
+    pub state: UpdateState,
+    pub available_version: Option<String>,
+    pub release_url: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub message: Option<String>,
+    pub can_auto_install: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
+    #[serde(default)]
+    pub app_version: String,
     pub config: Config,
     pub vault_fingerprint: String,
     pub health: TrayHealth,
@@ -182,6 +207,8 @@ pub struct DaemonSnapshot {
     pub conflicts: Vec<ConflictRecord>,
     pub path_mappings: Vec<PathMappingRecord>,
     pub workarounds: Vec<WorkaroundCard>,
+    #[serde(default)]
+    pub update: UpdateStatusSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +240,9 @@ pub enum IpcCommand {
     ImportPairingCode { code: String },
     RaiseClaudeRetention { days: u32 },
     TestCloudConnection,
+    SetAutoUpdate { enabled: bool },
+    CheckForUpdates,
+    InstallUpdate,
     Quit,
 }
 

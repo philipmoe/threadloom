@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
-use std::process::Command;
+use chatsync_core::hidden_command;
 use std::time::{Duration, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -1020,7 +1020,7 @@ impl AgentAdapter for AntigravityAdapter {
     fn is_app_running(&self) -> bool {
         #[cfg(windows)]
         {
-            if let Ok(out) = Command::new("tasklist")
+            if let Ok(out) = hidden_command("tasklist")
                 .args(["/FI", "IMAGENAME eq antigravity.exe", "/NH"])
                 .output()
             {

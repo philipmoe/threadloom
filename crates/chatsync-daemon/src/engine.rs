@@ -10,33 +10,57 @@ use chatsync_core::denylist::is_denylisted;
 use chatsync_core::secrets::{load_cloud_secret, save_vault_key, store_cloud_secret};
 use chatsync_core::{
     AgentKind, AgentStatus, Catalog, DaemonSnapshot, IpcCommand, IpcResponse, PeerInfo,
-    PendingImportRecord, RollbackStore, SchemaCheckResult, TrayHealth, VaultKey, WorkaroundCard,
+    PendingImportRecord, RollbackStore, SchemaCheckResult, TrayHealth, UpdateState,
+    UpdateStatusSnapshot, VaultKey, WorkaroundCard,
 };
 use chatsync_net::{
-    choose_route, send_pack_lan, spawn_lan_discovery, spawn_lan_server, DiscoveredPeer,
-    GetObjectResult, LocalHubMailbox, RouteDecision, S3MailboxClient,
+    choose_route, is_writable_installer_dir, send_pack_lan, spawn_installer_update,
+    spawn_lan_discovery, spawn_lan_server, DiscoveredPeer, GetObjectResult, LocalHubMailbox,
+    ReleaseInfo, RouteDecision, S3MailboxClient, UpdateCheckOutcome, UpdateClient,
 };
 use chatsync_power::{is_on_battery, spawn_power_listener, DebouncePolicy, PowerEvent};
 use chrono::{DateTime, Utc};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use chatsync_core::hidden_command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_PENDING_CLOUD_BYTES: u64 = 100 * 1024 * 1024;
 const STALE_PENDING_CLOUD_SECS: u64 = 7 * 24 * 3600;
 const UPLOADED_CLOUD_PACKS_KV: &str = "uploaded_cloud_packs";
+const FAILED_UPDATE_VERSION_KV: &str = "failed_update_version";
 const AUTOSTART_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VALUE_NAME: &str = "chatsync";
+
+#[cfg(windows)]
+fn is_ui_currently_open() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = "Local\\chatsync-ui.singleton\0".encode_utf16().collect();
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        false
+    } else {
+        unsafe { CloseHandle(handle) };
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn is_ui_currently_open() -> bool {
+    false
+}
 
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        Command::new("reg")
+        hidden_command("reg")
             .args(["query", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME])
             .output()
             .map(|o| o.status.success())
@@ -54,7 +78,7 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
         if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("Cannot locate executable: {e}"))?;
             let value = format!("\"{}\"", exe.display());
-            let out = Command::new("reg")
+            let out = hidden_command("reg")
                 .args([
                     "add",
                     AUTOSTART_REG_KEY,
@@ -77,7 +101,7 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
                 ))
             }
         } else {
-            let out = Command::new("reg")
+            let out = hidden_command("reg")
                 .args(["delete", AUTOSTART_REG_KEY, "/v", AUTOSTART_VALUE_NAME, "/f"])
                 .output()
                 .map_err(|e| format!("Failed to invoke reg.exe: {e}"))?;
@@ -284,6 +308,16 @@ struct EngineState {
     last_change: Option<Instant>,
     last_cloud_checkpoint: Instant,
     known_cloud_peers: Vec<String>,
+    update_etag: Option<String>,
+    update_status: UpdateStatusSnapshot,
+    available_release: Option<ReleaseInfo>,
+    update_in_progress: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UpdateTrigger {
+    Check { manual: bool },
+    InstallNow,
 }
 
 pub struct Engine {
@@ -296,7 +330,11 @@ pub struct Engine {
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     state: RwLock<EngineState>,
     sync_trigger: mpsc::UnboundedSender<SyncReason>,
+    update_trigger: mpsc::UnboundedSender<UpdateTrigger>,
+    update_rx: Mutex<Option<mpsc::UnboundedReceiver<UpdateTrigger>>>,
+    shutdown_handle: Mutex<Option<Arc<tokio::sync::Notify>>>,
     on_snapshot_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    can_auto_install: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -310,10 +348,14 @@ pub enum SyncReason {
 impl Engine {
     pub fn new(
         home: PathBuf,
-        config: Config,
+        mut config: Config,
         vault_key: VaultKey,
         eco_qos: bool,
     ) -> anyhow::Result<(Arc<Self>, mpsc::UnboundedReceiver<SyncReason>)> {
+        #[cfg(windows)]
+        {
+            config.autostart_enabled = is_autostart_enabled();
+        }
         let catalog = Catalog::open(&home)?;
         let rollback = RollbackStore::new(&home, config.rollback_max_bytes)?;
         let claude = ClaudeCodeAdapter::new(ClaudeCodeAdapter::default_root());
@@ -323,6 +365,10 @@ impl Engine {
         let codex_schema = codex.verify_schema();
         let antigravity_schema = antigravity.verify_schema();
         let (sync_tx, sync_rx) = mpsc::unbounded_channel();
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        let can_auto_install = std::env::current_exe()
+            .map(|p| is_writable_installer_dir(&p))
+            .unwrap_or(false);
 
         let eng = Arc::new(Self {
             home,
@@ -351,11 +397,34 @@ impl Engine {
                 last_change: None,
                 last_cloud_checkpoint: Instant::now(),
                 known_cloud_peers: Vec::new(),
+                update_etag: None,
+                update_status: UpdateStatusSnapshot {
+                    can_auto_install,
+                    ..Default::default()
+                },
+                available_release: None,
+                update_in_progress: false,
             }),
             sync_trigger: sync_tx,
+            update_trigger: update_tx,
+            update_rx: Mutex::new(Some(update_rx)),
+            shutdown_handle: Mutex::new(None),
             on_snapshot_cb: Mutex::new(None),
+            can_auto_install,
         });
         Ok((eng, sync_rx))
+    }
+
+    pub fn set_shutdown_handle(&self, notify: Arc<tokio::sync::Notify>) {
+        *self.shutdown_handle.lock().unwrap() = Some(notify);
+    }
+
+    pub fn trigger_update_check(&self, manual: bool) {
+        let _ = self.update_trigger.send(UpdateTrigger::Check { manual });
+    }
+
+    pub fn trigger_update_install(&self) {
+        let _ = self.update_trigger.send(UpdateTrigger::InstallNow);
     }
 
     pub fn set_ui_notifier<F>(&self, cb: F)
@@ -646,6 +715,261 @@ impl Engine {
                 }
             }
         });
+
+        // 5. Fast GitHub Releases auto-updater (ETag 304 checks + SHA-256 verified silent installs).
+        if let Some(mut update_rx) = self.update_rx.lock().unwrap().take() {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                let client = UpdateClient::new(APP_VERSION);
+                // Fast first check 3s after launch so startup stays instantaneous.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                eng.run_update_check(&client, false).await;
+
+                let mut last_check = Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tokio::select! {
+                        Some(trig) = update_rx.recv() => {
+                            match trig {
+                                UpdateTrigger::Check { manual } => {
+                                    eng.run_update_check(&client, manual).await;
+                                    last_check = Instant::now();
+                                }
+                                UpdateTrigger::InstallNow => {
+                                    eng.run_update_install(&client, false).await;
+                                }
+                            }
+                        }
+                        _ = tick.tick() => {
+                            let (enabled, on_batt) = {
+                                let st = eng.state.read().await;
+                                (st.config.auto_update_enabled, st.on_battery)
+                            };
+                            if !enabled {
+                                continue;
+                            }
+                            // ETag 304 checks don't burn GitHub's core rate limit -> fast 2 min AC checks.
+                            let interval = if on_batt {
+                                Duration::from_secs(600)
+                            } else {
+                                Duration::from_secs(120)
+                            };
+                            if last_check.elapsed() >= interval {
+                                eng.run_update_check(&client, false).await;
+                                last_check = Instant::now();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    async fn run_update_check(&self, client: &UpdateClient, manual: bool) {
+        let etag = {
+            let mut st = self.state.write().await;
+            if st.update_in_progress {
+                return;
+            }
+            st.update_in_progress = true;
+            st.update_status.state = UpdateState::Checking;
+            st.update_status.message = Some("Checking GitHub Releases…".into());
+            // Always bypass cached ETag on manual click so the user gets a fresh answer.
+            if manual { None } else { st.update_etag.clone() }
+        };
+        self.notify_ui();
+
+        let res = client.check_latest(etag.as_deref()).await;
+        let now = Utc::now();
+        let mut should_auto_install = false;
+        let mut new_release: Option<ReleaseInfo> = None;
+
+        {
+            let mut st = self.state.write().await;
+            st.update_status.last_checked_at = Some(now);
+            match res {
+                Ok(UpdateCheckOutcome::NotModified) => {
+                    if let Some(rel) = st.available_release.clone() {
+                        let ver = rel.version.clone();
+                        let previously_failed = self
+                            .catalog
+                            .lock()
+                            .unwrap()
+                            .get_kv(FAILED_UPDATE_VERSION_KV)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(ver.as_str());
+                        st.update_status.state = UpdateState::Available;
+                        st.update_status.available_version = Some(ver.clone());
+                        st.update_status.release_url = Some(rel.html_url.clone());
+                        st.update_status.message = Some(format!("Update v{ver} available"));
+                        if st.config.auto_update_enabled
+                            && self.can_auto_install
+                            && !st.syncing
+                            && (!previously_failed || manual)
+                        {
+                            should_auto_install = true;
+                        }
+                        new_release = Some(rel);
+                    } else {
+                        st.update_status.state = UpdateState::UpToDate;
+                        st.update_status.message = Some(format!("Up to date (v{APP_VERSION})"));
+                    }
+                }
+                Ok(UpdateCheckOutcome::UpToDate { etag }) => {
+                    if let Some(t) = etag {
+                        st.update_etag = Some(t);
+                    }
+                    st.available_release = None;
+                    st.update_status.state = UpdateState::UpToDate;
+                    st.update_status.available_version = None;
+                    st.update_status.release_url = None;
+                    st.update_status.message = Some(format!("Up to date (v{APP_VERSION})"));
+                }
+                Ok(UpdateCheckOutcome::Available { release, etag }) => {
+                    if let Some(t) = etag {
+                        st.update_etag = Some(t);
+                    }
+                    let ver = release.version.clone();
+                    let url = release.html_url.clone();
+                    let previously_failed = self
+                        .catalog
+                        .lock()
+                        .unwrap()
+                        .get_kv(FAILED_UPDATE_VERSION_KV)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some(ver.as_str());
+                    st.available_release = Some(release.clone());
+                    st.update_status.state = UpdateState::Available;
+                    st.update_status.available_version = Some(ver.clone());
+                    st.update_status.release_url = Some(url);
+                    st.update_status.message = Some(if self.can_auto_install {
+                        format!("Update v{ver} ready")
+                    } else {
+                        format!("Update v{ver} available (click Update Now)")
+                    });
+                    if st.config.auto_update_enabled
+                        && self.can_auto_install
+                        && !st.syncing
+                        && (!previously_failed || manual)
+                    {
+                        should_auto_install = true;
+                    }
+                    new_release = Some(release);
+                }
+                Err(e) => {
+                    st.update_status.state = UpdateState::Error;
+                    st.update_status.message = Some(e);
+                }
+            }
+            st.update_in_progress = false;
+        }
+        self.notify_ui();
+
+        if should_auto_install && new_release.is_some() {
+            self.run_update_install(client, true).await;
+        }
+    }
+
+    async fn run_update_install(&self, client: &UpdateClient, is_auto: bool) {
+        let release = {
+            let mut st = self.state.write().await;
+            if st.update_in_progress {
+                return;
+            }
+            let Some(rel) = st.available_release.clone() else {
+                return;
+            };
+            if is_auto && st.syncing {
+                st.update_status.message =
+                    Some(format!("Update v{} waiting for active sync to finish…", rel.version));
+                return;
+            }
+            st.update_in_progress = true;
+            st.update_status.state = UpdateState::Downloading;
+            st.update_status.message = Some(format!(
+                "Downloading v{} & verifying SHA-256…",
+                rel.version
+            ));
+            rel
+        };
+        self.notify_ui();
+
+        let cache_dir = self.home.join("updates");
+        match client.download_verified_installer(&release, &cache_dir).await {
+            Ok(installer_path) => {
+                let install_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let silent = self.can_auto_install;
+                let reopen_ui = is_ui_currently_open();
+                let log_path = self.home.join("update.log");
+
+                {
+                    let mut st = self.state.write().await;
+                    st.update_status.state = UpdateState::Installing;
+                    st.update_status.message = Some(if silent {
+                        format!("Installing v{} silently and restarting…", release.version)
+                    } else {
+                        format!("Launched v{} installer wizard…", release.version)
+                    });
+                }
+                self.notify_ui();
+
+                if let Err(e) = spawn_installer_update(
+                    &installer_path,
+                    &install_dir,
+                    silent,
+                    reopen_ui,
+                    &log_path,
+                ) {
+                    let _ = self
+                        .catalog
+                        .lock()
+                        .unwrap()
+                        .set_kv(FAILED_UPDATE_VERSION_KV, &release.version);
+                    let mut st = self.state.write().await;
+                    st.update_status.state = UpdateState::Error;
+                    st.update_status.message = Some(e);
+                    st.update_in_progress = false;
+                    self.notify_ui();
+                    return;
+                }
+
+                tracing::info!(
+                    version = %release.version,
+                    silent,
+                    reopen_ui,
+                    "Verified update installer launched — shutting down daemon cleanly"
+                );
+                // Clear any previous failure marker once we successfully hand off to the installer.
+                let _ = self
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .set_kv(FAILED_UPDATE_VERSION_KV, "");
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Some(sd) = self.shutdown_handle.lock().unwrap().as_ref() {
+                    sd.notify_one();
+                }
+            }
+            Err(e) => {
+                let _ = self
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .set_kv(FAILED_UPDATE_VERSION_KV, &release.version);
+                let mut st = self.state.write().await;
+                st.update_status.state = UpdateState::Error;
+                st.update_status.message = Some(e);
+                st.update_in_progress = false;
+                self.notify_ui();
+            }
+        }
     }
 
     fn build_s3_client(&self, cfg: &Config) -> Option<S3MailboxClient> {
@@ -1479,12 +1803,10 @@ impl Engine {
             TrayHealth::Paused
         };
 
-        let mut snapshot_cfg = st.config.clone();
-        #[cfg(windows)]
-        {
-            snapshot_cfg.autostart_enabled = is_autostart_enabled();
-        }
+        let snapshot_cfg = st.config.clone();
+        let update_snap = st.update_status.clone();
         DaemonSnapshot {
+            app_version: APP_VERSION.to_string(),
             config: snapshot_cfg,
             vault_fingerprint: st.vault_key.fingerprint(),
             health,
@@ -1500,6 +1822,7 @@ impl Engine {
             conflicts,
             path_mappings,
             workarounds,
+            update: update_snap,
         }
     }
 
@@ -1814,6 +2137,56 @@ impl Engine {
                         snapshot: None,
                         pairing_code: None,
                     },
+                }
+            }
+            IpcCommand::SetAutoUpdate { enabled } => {
+                {
+                    let mut st = self.state.write().await;
+                    st.config.auto_update_enabled = enabled;
+                    let _ = save_config(&self.home, &st.config);
+                }
+                if enabled {
+                    self.trigger_update_check(false);
+                }
+                self.notify_ui();
+                IpcResponse {
+                    ok: true,
+                    message: if enabled {
+                        "Automatic GitHub updates enabled".into()
+                    } else {
+                        "Automatic GitHub updates disabled (manual checks still available)".into()
+                    },
+                    snapshot: Some(self.build_snapshot().await),
+                    pairing_code: None,
+                }
+            }
+            IpcCommand::CheckForUpdates => {
+                self.trigger_update_check(true);
+                IpcResponse {
+                    ok: true,
+                    message: "Checking GitHub Releases for updates…".into(),
+                    snapshot: Some(self.build_snapshot().await),
+                    pairing_code: None,
+                }
+            }
+            IpcCommand::InstallUpdate => {
+                let has_release = self.state.read().await.available_release.is_some();
+                if has_release {
+                    self.trigger_update_install();
+                    IpcResponse {
+                        ok: true,
+                        message: "Downloading & verifying update…".into(),
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    }
+                } else {
+                    self.trigger_update_check(true);
+                    IpcResponse {
+                        ok: true,
+                        message: "No cached update yet — checking GitHub now…".into(),
+                        snapshot: Some(self.build_snapshot().await),
+                        pairing_code: None,
+                    }
                 }
             }
             IpcCommand::Quit => IpcResponse {

@@ -5,7 +5,7 @@
 ;   installer\dist\threadloom-Setup-0.1.0-x64.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppName "threadloom"
 #define MyAppPublisher "philipmoe"
@@ -72,14 +72,40 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#MyDaemonExe}"; Description: "Start {#MyAppName} background tray daemon"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#MyUiExe}"; Description: "Open {#MyAppName} Dashboard"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyDaemonExe}"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchDaemon
+Filename: "{app}\{#MyUiExe}"; Flags: nowait skipifnotsilent; Check: ShouldReopenUi
 
 [Code]
+function HasParamFlag(const Flag: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Flag) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
+function ShouldRelaunchDaemon: Boolean;
+begin
+  Result := HasParamFlag('/RELAUNCH=1');
+end;
+
+function ShouldReopenUi: Boolean;
+begin
+  Result := HasParamFlag('/REOPENUI=1');
+end;
+
 procedure StopRunningApp;
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#MyUiExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#MyDaemonExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  { Do NOT pass /T: during auto-update the daemon spawns this installer. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyUiExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyDaemonExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
 end;
 

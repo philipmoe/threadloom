@@ -2,6 +2,7 @@
 
 use chatsync_core::{
     chatsync_home, AgentKind, CloudProvider, DaemonSnapshot, IpcCommand, IpcResponse, SyncMode,
+    UpdateState,
 };
 use eframe::egui;
 use serde::Deserialize;
@@ -21,9 +22,11 @@ fn send_ipc(home: &PathBuf, cmd: &IpcCommand) -> Result<IpcResponse, String> {
         .map_err(|_| "chatsync-daemon is not running. Start chatsync-daemon first.".to_string())?;
     let ep: IpcEndpoint =
         serde_json::from_slice(&raw).map_err(|e| format!("Invalid ipc.json: {e}"))?;
-    let mut stream = TcpStream::connect(("127.0.0.1", ep.port))
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], ep.port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("Cannot connect to daemon: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let req = serde_json::json!({
         "token": ep.token,
         "command": cmd,
@@ -90,7 +93,10 @@ fn try_spawn_sibling_daemon() -> bool {
     else {
         return false;
     };
-    std::process::Command::new(daemon_path).spawn().is_ok()
+    std::process::Command::new(daemon_path)
+        .arg("--no-open-ui")
+        .spawn()
+        .is_ok()
 }
 
 impl DashboardApp {
@@ -207,7 +213,12 @@ impl eframe::App for DashboardApp {
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("chatsync");
+                ui.heading("threadloom");
+                if let Some(snap) = &self.snap {
+                    if !snap.app_version.is_empty() {
+                        ui.label(egui::RichText::new(format!("v{}", snap.app_version)).small().weak());
+                    }
+                }
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Overview, "Overview");
                 ui.selectable_value(&mut self.tab, Tab::RoutingAndR2, "Wi-Fi & R2 Setup");
@@ -215,6 +226,23 @@ impl eframe::App for DashboardApp {
                 ui.selectable_value(&mut self.tab, Tab::PathMap, "Path Map");
                 ui.selectable_value(&mut self.tab, Tab::Conflicts, "Conflicts & Pending");
                 ui.selectable_value(&mut self.tab, Tab::Workarounds, "Help / Workarounds");
+                if let Some(ver) = self
+                    .snap
+                    .as_ref()
+                    .and_then(|s| s.update.available_version.clone())
+                {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new(format!("Update v{ver} ready"))
+                                    .color(egui::Color32::from_rgb(34, 197, 94)),
+                            )
+                            .clicked()
+                        {
+                            self.exec(IpcCommand::InstallUpdate);
+                        }
+                    });
+                }
             });
             ui.label(
                 egui::RichText::new("Closing this window exits the UI process completely (0 MB GUI RAM). Background tray daemon keeps watching at ~0% CPU.")
@@ -299,6 +327,56 @@ impl DashboardApp {
                     .small()
                     .weak(),
             );
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            let ver = if snap.app_version.is_empty() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                snap.app_version.as_str()
+            };
+            ui.strong(format!("Updates (v{ver})"));
+            let status_text = snap
+                .update
+                .message
+                .as_deref()
+                .unwrap_or("Checks GitHub Releases automatically via ETag (304 = zero rate-limit burn).");
+            let status_color = match snap.update.state {
+                UpdateState::Available | UpdateState::UpToDate => {
+                    egui::Color32::from_rgb(34, 197, 94)
+                }
+                UpdateState::Checking | UpdateState::Downloading | UpdateState::Installing => {
+                    egui::Color32::from_rgb(6, 182, 212)
+                }
+                UpdateState::Error => egui::Color32::from_rgb(239, 68, 68),
+                UpdateState::Idle => ui.visuals().text_color(),
+            };
+            ui.colored_label(status_color, status_text);
+            ui.horizontal(|ui| {
+                let mut auto_upd = snap.config.auto_update_enabled;
+                if ui
+                    .checkbox(&mut auto_upd, "Instant auto-update from GitHub Releases (SHA-256 verified)")
+                    .changed()
+                {
+                    self.exec(IpcCommand::SetAutoUpdate { enabled: auto_upd });
+                }
+                if ui.button("Check Now").clicked() {
+                    self.exec(IpcCommand::CheckForUpdates);
+                }
+                if let Some(new_ver) = &snap.update.available_version {
+                    if ui.button(format!("Update to v{new_ver} Now")).clicked() {
+                        self.exec(IpcCommand::InstallUpdate);
+                    }
+                }
+            });
+            if !snap.update.can_auto_install {
+                ui.label(
+                    egui::RichText::new("Running from a portable/admin directory — updates download & verify SHA-256, then open the installer wizard.")
+                        .small()
+                        .weak(),
+                );
+            }
         });
 
         ui.add_space(8.0);
@@ -705,10 +783,17 @@ impl DashboardApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // Prevent duplicate dashboard windows on rapid relaunch.
+    #[cfg(windows)]
+    let _ui_instance = match acquire_ui_singleton() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([860.0, 620.0])
-            .with_title("chatsync — Local-First Agent Chat Sync"),
+            .with_title(format!("threadloom v{} — Local-First Agent Chat Sync", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     };
     eframe::run_native(
@@ -716,4 +801,33 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(DashboardApp::new()))),
     )
+}
+
+#[cfg(windows)]
+struct UiMutexGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for UiMutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_ui_singleton() -> Option<UiMutexGuard> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\chatsync-ui.singleton\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(UiMutexGuard(std::ptr::null_mut()));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(UiMutexGuard(handle))
 }

@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Internal flag: exit silently instead of opening the Dashboard if already running.
+    #[arg(long, hide = true)]
+    no_open_ui: bool,
+
     /// Optional operation mode (`hub` initializes a pure-LAN encrypted mailbox folder).
     #[arg(long)]
     mode: Option<String>,
@@ -100,7 +104,7 @@ fn main() -> anyhow::Result<()> {
         match acquire_single_instance_mutex() {
             Some(guard) => guard,
             None => {
-                if !cli.headless {
+                if !cli.headless && !cli.no_open_ui {
                     tray::launch_dashboard_subprocess();
                 }
                 return Ok(());
@@ -128,6 +132,7 @@ fn main() -> anyhow::Result<()> {
 
     let (engine, sync_rx) = engine::Engine::new(home.clone(), config, vault_key, eco_qos)?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    engine.set_shutdown_handle(Arc::clone(&shutdown));
     let shutdown_clone = Arc::clone(&shutdown);
 
     let rt_handle = rt.handle().clone();

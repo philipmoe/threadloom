@@ -2,6 +2,7 @@ use chatsync_core::adapter::{AgentAdapter, ImportOutcome};
 use chatsync_core::catalog::Catalog;
 use chatsync_core::chunk::PackEntry;
 use chatsync_core::denylist::is_denylisted;
+use chatsync_core::hidden_command;
 use chatsync_core::rollback::RollbackStore;
 use chatsync_core::types::{
     AgentKind, ConflictRecord, GitContext, RevisionOutcome, SchemaCheckResult,
@@ -10,7 +11,6 @@ use chrono::Utc;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use uuid::Uuid;
 
 pub struct ClaudeCodeAdapter {
@@ -270,7 +270,7 @@ pub fn export_git_wip_patch(cwd: &Path) -> Result<Vec<u8>, String> {
     if !cwd.exists() {
         return Err(format!("Repository path does not exist: {}", cwd.display()));
     }
-    let has_head = Command::new("git")
+    let has_head = hidden_command("git")
         .args(["rev-parse", "--verify", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -281,7 +281,7 @@ pub fn export_git_wip_patch(cwd: &Path) -> Result<Vec<u8>, String> {
     } else {
         &["diff", "--binary"]
     };
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -302,7 +302,7 @@ pub fn apply_git_wip_patch(cwd: &Path, patch_bytes: &[u8]) -> Result<(), String>
     if patch_bytes.is_empty() {
         return Err("WIP patch is empty — nothing to apply.".into());
     }
-    let status_out = Command::new("git")
+    let status_out = hidden_command("git")
         .args(["status", "--porcelain"])
         .current_dir(cwd)
         .output()
@@ -329,7 +329,7 @@ pub fn apply_git_wip_patch(cwd: &Path, patch_bytes: &[u8]) -> Result<(), String>
         .map_err(|e| format!("Failed to write temp patch file: {e}"))?;
 
     let tmp_str = tmp_path.to_string_lossy().to_string();
-    let check_res = Command::new("git")
+    let check_res = hidden_command("git")
         .args(["apply", "--check", &tmp_str])
         .current_dir(cwd)
         .output();
@@ -346,7 +346,7 @@ pub fn apply_git_wip_patch(cwd: &Path, patch_bytes: &[u8]) -> Result<(), String>
         }
     }
 
-    let apply_res = Command::new("git")
+    let apply_res = hidden_command("git")
         .args(["apply", &tmp_str])
         .current_dir(cwd)
         .output();
@@ -431,7 +431,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     fn is_app_running(&self) -> bool {
         #[cfg(windows)]
         {
-            if let Ok(out) = Command::new("tasklist")
+            if let Ok(out) = hidden_command("tasklist")
                 .args(["/FI", "IMAGENAME eq claude.exe", "/NH"])
                 .output()
             {
@@ -691,7 +691,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .args(args)
         .current_dir(cwd)
         .output()
@@ -710,6 +710,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn append_tail_export_and_conflict_forking_preserve_all_turns() {

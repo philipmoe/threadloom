@@ -1,10 +1,15 @@
 pub mod hub;
 pub mod lan;
 pub mod s3;
+pub mod updater;
 
 pub use hub::LocalHubMailbox;
 pub use lan::{send_pack_lan, spawn_lan_discovery, spawn_lan_server, DiscoveredPeer, LanMessage};
 pub use s3::{GetObjectResult, S3Error, S3MailboxClient};
+pub use updater::{
+    is_newer_version, is_writable_installer_dir, parse_semver, spawn_installer_update,
+    ReleaseAssetInfo, ReleaseInfo, UpdateCheckOutcome, UpdateClient,
+};
 
 use chatsync_core::SyncMode;
 

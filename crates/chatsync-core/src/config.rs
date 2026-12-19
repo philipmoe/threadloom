@@ -142,6 +142,9 @@ pub struct Config {
     pub enable_antigravity_readonly: bool,
     #[serde(default)]
     pub autostart_enabled: bool,
+    /// Seamless background updates from GitHub Releases (SHA-256 verified, per-user silent installs).
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
     #[serde(default)]
     pub cloud: CloudConfig,
     /// Max rollback storage budget in bytes (default 500 MB).
@@ -149,6 +152,9 @@ pub struct Config {
     pub rollback_max_bytes: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_lan_port() -> u16 {
     45891
 }
@@ -175,6 +181,7 @@ impl Default for Config {
             enable_codex_readonly: true,
             enable_antigravity_readonly: true,
             autostart_enabled: false,
+            auto_update_enabled: true,
             cloud: CloudConfig::default(),
             rollback_max_bytes: default_rollback_bytes(),
         }

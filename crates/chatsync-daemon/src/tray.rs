@@ -72,7 +72,8 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
     let open_dash = MenuItem::new("Open Dashboard… (closes to 0 MB RAM)", true, None);
     let apply_pending = MenuItem::new("Apply Pending Imports (0)…", true, None);
     let rollback = MenuItem::new("Rollback Last Change…", true, None);
-    let quit = MenuItem::new("Quit chatsync", true, None);
+    let check_update = MenuItem::new(format_update_label(&snap), true, None);
+    let quit = MenuItem::new("Quit threadloom", true, None);
 
     let _ = menu.append(&header);
     let _ = menu.append(&r2_line);
@@ -85,6 +86,7 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
     let _ = menu.append(&open_dash);
     let _ = menu.append(&apply_pending);
     let _ = menu.append(&rollback);
+    let _ = menu.append(&check_update);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit);
 
@@ -122,6 +124,7 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
     let dash_id = open_dash.id().clone();
     let apply_id = apply_pending.id().clone();
     let rollback_id = rollback.id().clone();
+    let update_id = check_update.id().clone();
     let quit_id = quit.id().clone();
 
     MenuEvent::set_event_handler(Some(move |_ev| unsafe {
@@ -143,6 +146,7 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
         &ag_codex,
         &ag_antigravity,
         &apply_pending,
+        &check_update,
     );
 
     unsafe {
@@ -184,6 +188,22 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
                         rt_handle.spawn(async move {
                             let _ = eng.handle_command(IpcCommand::RollbackLast).await;
                         });
+                    } else if ev.id == update_id {
+                        let eng = Arc::clone(&engine);
+                        rt_handle.spawn(async move {
+                            let has_avail = eng
+                                .build_snapshot()
+                                .await
+                                .update
+                                .available_version
+                                .is_some();
+                            let cmd = if has_avail {
+                                IpcCommand::InstallUpdate
+                            } else {
+                                IpcCommand::CheckForUpdates
+                            };
+                            let _ = eng.handle_command(cmd).await;
+                        });
                     } else if ev.id == quit_id {
                         shutdown.notify_one();
                     }
@@ -203,6 +223,7 @@ pub fn run_tray_loop(engine: Arc<Engine>, rt_handle: tokio::runtime::Handle, shu
                     &ag_codex,
                     &ag_antigravity,
                     &apply_pending,
+                    &check_update,
                 );
                 continue;
             }
@@ -247,6 +268,7 @@ fn refresh_menu(
     ag_codex: &MenuItem,
     ag_antigravity: &MenuItem,
     apply_pending: &MenuItem,
+    check_update: &MenuItem,
 ) {
     header.set_text(format_header(snap));
     r2_line.set_text(format_r2_line(snap));
@@ -267,15 +289,32 @@ fn refresh_menu(
         "Apply Pending Imports ({})…",
         snap.pending_imports.len()
     ));
+    check_update.set_text(format_update_label(snap));
     let _ = tray.set_tooltip(Some(format_tooltip(snap)));
     let _ = tray.set_icon(Some(make_status_icon(snap.health)));
+}
+
+#[cfg(windows)]
+fn format_update_label(snap: &chatsync_core::DaemonSnapshot) -> String {
+    if let Some(ver) = &snap.update.available_version {
+        format!("Install Update v{ver}…")
+    } else if snap.update.state == chatsync_core::UpdateState::Checking {
+        "Checking for Updates…".into()
+    } else if snap.update.state == chatsync_core::UpdateState::Downloading {
+        "Downloading Update…".into()
+    } else if snap.update.state == chatsync_core::UpdateState::Installing {
+        "Installing Update…".into()
+    } else {
+        format!("Check for Updates (v{})", snap.app_version)
+    }
 }
 
 #[cfg(windows)]
 fn format_header(snap: &chatsync_core::DaemonSnapshot) -> String {
     let pwr = if snap.on_battery { "Battery" } else { "AC" };
     format!(
-        "chatsync — {} · {} · {}",
+        "threadloom v{} — {} · {} · {}",
+        snap.app_version,
         snap.active_route,
         format!("{} LAN peer(s)", snap.peers.len()),
         pwr
