@@ -1018,6 +1018,18 @@ impl DashboardApp {
 }
 
 fn main() -> eframe::Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        let path = chatsync_home().join("crash-ui.log");
+        let msg = format!("[{}] UI PANIC: {info}\n", chrono::Utc::now().to_rfc3339());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
     // Prevent duplicate dashboard windows on rapid relaunch.
     #[cfg(windows)]
     let _ui_instance = match acquire_ui_singleton() {

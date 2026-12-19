@@ -37,7 +37,7 @@ jobs:
       - name: Build installer EXE
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { '0.2.2' }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { '0.2.3' }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           & $iscc "/DMyAppVersion=$ver" installer\threadloom.iss
           $exe = Get-ChildItem installer\dist\*.exe | Select-Object -First 1

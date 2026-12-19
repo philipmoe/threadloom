@@ -447,11 +447,21 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn export_deltas(&self, catalog: &Catalog) -> Result<Vec<PackEntry>, String> {
+        const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_ENTRY_BYTES: u64 = 12 * 1024 * 1024;
+
         let mut files = Vec::new();
         self.collect_jsonl_files(&mut files);
+        files.sort();
         let mut entries = Vec::new();
+        let mut batch_bytes = 0usize;
+        let mut git_cache: std::collections::HashMap<String, Option<GitContext>> =
+            std::collections::HashMap::new();
 
         for path in files {
+            if batch_bytes >= MAX_EXPORT_BYTES && !entries.is_empty() {
+                break;
+            }
             let Ok(rel) = path.strip_prefix(&self.root) else {
                 continue;
             };
@@ -485,16 +495,25 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
             let (is_append, offset, payload, parent_hash) = match prev {
                 Some((prev_off, prev_hash, prev_size)) if size > prev_off && size >= prev_size => {
-                    // Append-only tail read! Reads ONLY new bytes since last sync.
+                    // Bounded append-only tail read (<= 12 MB per chunk so RAM stays tiny!).
+                    let to_read = (size - prev_off).min(MAX_ENTRY_BYTES);
                     let mut f = File::open(&path).map_err(|e| e.to_string())?;
                     f.seek(SeekFrom::Start(prev_off))
                         .map_err(|e| e.to_string())?;
-                    let mut tail = Vec::with_capacity((size - prev_off) as usize);
-                    f.read_to_end(&mut tail).map_err(|e| e.to_string())?;
+                    let mut tail = Vec::with_capacity(to_read as usize);
+                    f.take(to_read)
+                        .read_to_end(&mut tail)
+                        .map_err(|e| e.to_string())?;
                     (true, prev_off, tail, Some(prev_hash))
                 }
                 _ => {
-                    let full = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    // Bounded initial read (<= 12 MB); remaining bytes stream as append chunks.
+                    let to_read = size.min(MAX_ENTRY_BYTES);
+                    let f = File::open(&path).map_err(|e| e.to_string())?;
+                    let mut full = Vec::with_capacity(to_read as usize);
+                    f.take(to_read)
+                        .read_to_end(&mut full)
+                        .map_err(|e| e.to_string())?;
                     (false, 0, full, None)
                 }
             };
@@ -503,27 +522,35 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 continue;
             }
 
-            // Compute full BLAKE3 hash safely using streaming reader for append case.
+            let end_offset = offset + payload.len() as u64;
             let full_blake3 = if is_append {
-                hash_file(&path).map_err(|e| e.to_string())?
+                hash_file_prefix(&path, end_offset).map_err(|e| e.to_string())?
             } else {
                 blake3::hash(&payload).to_hex().to_string()
             };
 
             let (cwd, title) = Self::extract_session_metadata(&path);
-            let git = cwd.as_deref().and_then(|c| Self::read_git_context(Path::new(c)));
+            let git = cwd.as_deref().and_then(|c| {
+                if let Some(cached) = git_cache.get(c) {
+                    return cached.clone();
+                }
+                let ctx = Self::read_git_context(Path::new(c));
+                git_cache.insert(c.to_string(), ctx.clone());
+                ctx
+            });
             let project_id = Self::normalize_project_id(
                 git.as_ref().and_then(|g| g.remote_url.as_deref()),
                 cwd.as_deref(),
             );
 
+            batch_bytes += payload.len();
             entries.push(PackEntry {
                 agent: AgentKind::ClaudeCode,
                 session_id,
                 rel_path: rel_str,
                 is_append,
                 offset,
-                total_size: size,
+                total_size: end_offset,
                 full_blake3,
                 parent_hash,
                 project_id,
@@ -686,6 +713,23 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_file_prefix(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let want = (buf.len() as u64).min(remaining) as usize;
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
     }
     Ok(hasher.finalize().to_hex().to_string())
 }

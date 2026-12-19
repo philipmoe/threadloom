@@ -13,6 +13,8 @@ use tokio::sync::{mpsc, RwLock};
 
 pub const LAN_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 pub const LAN_DISCOVERY_PORT: u16 = 45890;
+/// Distinct binary frame header for direct `PushPack` transfers (avoids JSON byte-array bloat!).
+pub const PACK_MAGIC: u32 = u32::from_be_bytes(*b"PK01");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanBeacon {
@@ -262,6 +264,60 @@ pub async fn spawn_lan_server(
                     }
                     return;
                 }
+                if len_or_magic == PACK_MAGIC {
+                    let key = Arc::clone(&*key_handle.read().await);
+                    let Ok(sender_len) = stream.read_u16().await else {
+                        return;
+                    };
+                    if sender_len == 0 || sender_len > 256 {
+                        return;
+                    }
+                    let mut sender_buf = vec![0u8; sender_len as usize];
+                    if stream.read_exact(&mut sender_buf).await.is_err() {
+                        return;
+                    }
+                    let Ok(sender_device_id) = String::from_utf8(sender_buf) else {
+                        return;
+                    };
+                    let Ok(hash_len) = stream.read_u16().await else {
+                        return;
+                    };
+                    if hash_len == 0 || hash_len > 128 {
+                        return;
+                    }
+                    let mut hash_buf = vec![0u8; hash_len as usize];
+                    if stream.read_exact(&mut hash_buf).await.is_err() {
+                        return;
+                    }
+                    let Ok(pack_hash) = String::from_utf8(hash_buf) else {
+                        return;
+                    };
+                    let Ok(sealed_len) = stream.read_u32().await else {
+                        return;
+                    };
+                    if sealed_len == 0 || sealed_len > 64 * 1024 * 1024 {
+                        return;
+                    }
+                    let mut sealed_pack = vec![0u8; sealed_len as usize];
+                    if stream.read_exact(&mut sealed_pack).await.is_err() {
+                        return;
+                    }
+                    // Verify BLAKE3 integrity + VaultKey authenticity before accepting!
+                    if blake3::hash(&sealed_pack).to_hex().as_str() != pack_hash {
+                        return;
+                    }
+                    if key.open(&sealed_pack, b"chatsync-pack-v1").is_err() {
+                        return;
+                    }
+                    let _ = tx.send((sender_device_id, pack_hash.clone(), sealed_pack));
+                    if let Ok(ack_raw) = serde_json::to_vec(&LanMessage::Ack { pack_hash }) {
+                        if let Ok(ack_sealed) = key.seal(&ack_raw, b"chatsync-lan-frame-v1") {
+                            let _ = stream.write_u32(ack_sealed.len() as u32).await;
+                            let _ = stream.write_all(&ack_sealed).await;
+                        }
+                    }
+                    return;
+                }
                 let len = len_or_magic;
                 let key = Arc::clone(&*key_handle.read().await);
                 if len == 0 || len > 128 * 1024 * 1024 {
@@ -297,7 +353,8 @@ pub async fn spawn_lan_server(
     Ok(actual_port)
 }
 
-/// Send a sealed pack directly over Wi-Fi TCP and wait for an encrypted Ack.
+/// Send a sealed pack directly over Wi-Fi TCP using raw binary framing (zero JSON bloat!)
+/// and wait for an encrypted Ack.
 pub async fn send_pack_lan(
     addr: SocketAddr,
     vault_key: &VaultKey,
@@ -305,26 +362,49 @@ pub async fn send_pack_lan(
     pack_hash: &str,
     sealed_pack: &[u8],
 ) -> Result<(), String> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+    if sender_device_id.len() > 256 || pack_hash.len() > 128 {
+        return Err("Invalid sender or pack hash length".into());
+    }
+    if sealed_pack.is_empty() || sealed_pack.len() > 64 * 1024 * 1024 {
+        return Err(format!(
+            "Refusing to send oversized LAN pack ({} bytes)",
+            sealed_pack.len()
+        ));
+    }
+    let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr))
         .await
         .map_err(|_| "LAN connect timeout".to_string())?
         .map_err(|e| format!("LAN connect failed: {e}"))?;
-    let msg = LanMessage::PushPack {
-        sender_device_id: sender_device_id.to_string(),
-        pack_hash: pack_hash.to_string(),
-        sealed_pack: sealed_pack.to_vec(),
-    };
-    let raw = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-    let frame = vault_key
-        .seal(&raw, b"chatsync-lan-frame-v1")
-        .map_err(|e| e.to_string())?;
     stream
-        .write_u32(frame.len() as u32)
+        .write_u32(PACK_MAGIC)
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(&frame).await.map_err(|e| e.to_string())?;
+    stream
+        .write_u16(sender_device_id.len() as u16)
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(sender_device_id.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_u16(pack_hash.len() as u16)
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(pack_hash.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_u32(sealed_pack.len() as u32)
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(sealed_pack)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let ack_len = tokio::time::timeout(Duration::from_secs(10), stream.read_u32())
+    let ack_len = tokio::time::timeout(Duration::from_secs(15), stream.read_u32())
         .await
         .map_err(|_| "LAN ack timeout".to_string())?
         .map_err(|e| format!("LAN ack read failed: {e}"))?;

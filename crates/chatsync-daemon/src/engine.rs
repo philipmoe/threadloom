@@ -1071,6 +1071,42 @@ impl Engine {
                 return Ok("No writable adapters active".into());
             }
 
+            // Decide route FIRST so offline/unpaired idle ticks read 0 bytes and spawn 0 git processes!
+            let lan_peers: Vec<DiscoveredPeer> = self
+                .peers
+                .read()
+                .await
+                .values()
+                .filter(|p| p.paired)
+                .cloned()
+                .collect();
+            let usage = {
+                let cat = self.catalog.lock().unwrap();
+                cat.get_r2_usage(
+                    cfg.cloud.class_a_monthly_cap,
+                    cfg.cloud.class_b_monthly_cap,
+                    cfg.cloud.storage_cap_bytes,
+                )
+                .map_err(|e| e.to_string())?
+            };
+            let hub = cfg.lan_hub_dir.clone().map(LocalHubMailbox::new);
+            let s3 = self.build_s3_client(&cfg);
+
+            let route = choose_route(
+                cfg.sync_mode,
+                !lan_peers.is_empty(),
+                hub.is_some(),
+                s3.is_some(),
+                usage.circuit_breaker_tripped,
+                force_cloud_checkpoint,
+            );
+            if matches!(route, RouteDecision::Paused) {
+                return Ok("Paused".into());
+            }
+            if matches!(route, RouteDecision::WaitOffline) {
+                return Ok(route_label(route, false));
+            }
+
             let mut deltas = Vec::new();
             let mut export_errors = Vec::new();
             let mut succeeded_any = false;
@@ -1117,35 +1153,6 @@ impl Engine {
                 return Err(export_errors.join("; "));
             }
 
-            let lan_peers: Vec<DiscoveredPeer> = self
-                .peers
-                .read()
-                .await
-                .values()
-                .filter(|p| p.paired)
-                .cloned()
-                .collect();
-            let usage = {
-                let cat = self.catalog.lock().unwrap();
-                cat.get_r2_usage(
-                    cfg.cloud.class_a_monthly_cap,
-                    cfg.cloud.class_b_monthly_cap,
-                    cfg.cloud.storage_cap_bytes,
-                )
-                .map_err(|e| e.to_string())?
-            };
-            let hub = cfg.lan_hub_dir.clone().map(LocalHubMailbox::new);
-            let s3 = self.build_s3_client(&cfg);
-
-            let route = choose_route(
-                cfg.sync_mode,
-                !lan_peers.is_empty(),
-                hub.is_some(),
-                s3.is_some(),
-                usage.circuit_breaker_tripped,
-                force_cloud_checkpoint,
-            );
-
             if deltas.is_empty() && !force_cloud_checkpoint {
                 return Ok(route_label(route, !lan_peers.is_empty()));
             }
@@ -1172,6 +1179,14 @@ impl Engine {
                 return Ok(route_label(route, !lan_peers.is_empty()));
             }
 
+            // Capture lightweight offset updates and MOVE deltas (no giant Vec clone!).
+            let raw_batch_bytes: usize = deltas.iter().map(|e| e.payload.len()).sum();
+            let offset_updates: Vec<(AgentKind, String, u64, String)> = deltas
+                .iter()
+                .filter(|e| !e.rel_path.starts_with("sqlrow://"))
+                .map(|e| (e.agent, e.rel_path.clone(), e.total_size, e.full_blake3.clone()))
+                .collect();
+
             let seq = {
                 let cat = self.catalog.lock().unwrap();
                 cat.next_seq().map_err(|e| e.to_string())?
@@ -1182,10 +1197,14 @@ impl Engine {
                 device_name: cfg.device_name.clone(),
                 seq,
                 created_at: Utc::now(),
-                entries: deltas.clone(),
+                entries: deltas,
             };
-            let (pack_hash, sealed_pack) =
-                seal_pack_portable(&vault_key, &pack).map_err(|e| e.to_string())?;
+            let key_for_seal = Arc::clone(&vault_key);
+            let (pack_hash, sealed_pack) = tokio::task::spawn_blocking(move || {
+                seal_pack_portable(&key_for_seal, &pack).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("Pack compression task failed: {e}"))??;
 
             let mut delivered_route = route_label(route, !lan_peers.is_empty());
             match route {
@@ -1252,19 +1271,15 @@ impl Engine {
             }
 
             // Record exported offsets only after pack delivery succeeds!
-            // Skip synthetic `sqlrow://` entries because adapters manage their own SQLite row hashes.
             {
                 let cat = self.catalog.lock().unwrap();
-                for entry in &deltas {
-                    if entry.rel_path.starts_with("sqlrow://") {
-                        continue;
-                    }
+                for (agent, rel_path, total_size, full_blake3) in &offset_updates {
                     let _ = cat.set_file_offset(
-                        entry.agent,
-                        &entry.rel_path,
-                        entry.total_size,
-                        &entry.full_blake3,
-                        entry.total_size,
+                        *agent,
+                        rel_path,
+                        *total_size,
+                        full_blake3,
+                        *total_size,
                     );
                 }
             }
@@ -1273,6 +1288,12 @@ impl Engine {
                 st.recent_sent_packs.push(pack_hash);
                 if st.recent_sent_packs.len() > 20 {
                     st.recent_sent_packs.remove(0);
+                }
+                // If this batch hit the size cap, schedule the next batch smoothly!
+                if raw_batch_bytes >= 12 * 1024 * 1024 {
+                    let now = Instant::now();
+                    st.dirty_since = Some(now);
+                    st.last_change = Some(now);
                 }
             }
             Ok(delivered_route)

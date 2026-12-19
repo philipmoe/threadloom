@@ -44,7 +44,23 @@ pub struct PackEntry {
     pub original_cwd: Option<String>,
     pub title: Option<String>,
     pub git: Option<GitContext>,
+    #[serde(with = "base64_bytes")]
     pub payload: Vec<u8>,
+}
+
+mod base64_bytes {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(d)?;
+        STANDARD.decode(encoded.as_bytes()).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Coalesced bundle of deltas compressed with Zstd and encrypted once per flush
@@ -167,7 +183,12 @@ mod tests {
         let opened = open_pack_portable(&key, &sealed, Some(&hash)).unwrap();
         assert_eq!(opened.entries.len(), 1);
         assert_eq!(opened.entries[0].session_id, "s1");
+        assert_eq!(opened.entries[0].payload, b"{\"a\":1}\n");
         assert!(open_pack_portable(&key, &sealed, Some("badhash")).is_err());
+
+        // Ensure payload is base64-encoded instead of a 3.6x-inflated JSON byte array.
+        let json = serde_json::to_string(&pack).unwrap();
+        assert!(json.contains("eyJhIjoxfQo="));
     }
 
     #[test]

@@ -71,6 +71,7 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
+    install_crash_log_hook("crash.log");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -124,9 +125,9 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let vault_key = load_or_create_vault_key(&home_key_id)?;
 
-    // Use a minimal 2-thread Tokio runtime so idle RAM/thread overhead stays tiny!
+    // Keep a compact 4-thread Tokio runtime so compression/IPC/pairing never starve each other.
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()?;
 
@@ -227,6 +228,25 @@ fn run_cli_command(home: &std::path::Path, cmd: Commands) -> anyhow::Result<()> 
             Ok(())
         }
     }
+}
+
+fn install_crash_log_hook(filename: &str) {
+    let fname = filename.to_string();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = chatsync_home().join(&fname);
+        let msg = format!(
+            "[{}] PANIC: {info}\n",
+            chrono::Utc::now().to_rfc3339()
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
 }
 
 fn send_and_print(home: &std::path::Path, cmd: IpcCommand) -> anyhow::Result<()> {
