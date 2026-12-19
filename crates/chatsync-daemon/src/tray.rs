@@ -312,12 +312,18 @@ fn format_update_label(snap: &chatsync_core::DaemonSnapshot) -> String {
 #[cfg(windows)]
 fn format_header(snap: &chatsync_core::DaemonSnapshot) -> String {
     let pwr = if snap.on_battery { "Battery" } else { "AC" };
+    let paired = snap.peers.iter().filter(|p| p.paired).count();
+    let total = snap.peers.len();
+    let lan_label = if total == 0 {
+        "0 PCs on LAN".into()
+    } else if paired == total {
+        format!("{paired} paired on LAN")
+    } else {
+        format!("{paired}/{total} paired on LAN")
+    };
     format!(
         "threadloom v{} — {} · {} · {}",
-        snap.app_version,
-        snap.active_route,
-        format!("{} LAN peer(s)", snap.peers.len()),
-        pwr
+        snap.app_version, snap.active_route, lan_label, pwr
     )
 }
 

@@ -5,7 +5,7 @@
 ;   installer\dist\threadloom-Setup-0.1.0-x64.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #define MyAppName "threadloom"
 #define MyAppPublisher "philipmoe"

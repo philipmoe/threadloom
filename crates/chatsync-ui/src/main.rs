@@ -381,12 +381,46 @@ impl DashboardApp {
 
         ui.add_space(8.0);
         ui.group(|ui| {
-            ui.strong(format!("Discovered Wi-Fi LAN Peers ({})", snap.peers.len()));
+            let paired_count = snap.peers.iter().filter(|p| p.paired).count();
+            ui.strong(format!(
+                "PCs on Same Network ({} detected · {} paired)",
+                snap.peers.len(),
+                paired_count
+            ));
             if snap.peers.is_empty() {
-                ui.label("No other paired PC currently awake on this Wi-Fi subnet. Closed-PC handoffs will use R2 / Hub automatically in Auto mode.");
+                ui.label("No other threadloom PC detected on this Wi-Fi/LAN right now.");
+                ui.label(
+                    egui::RichText::new("Tip: Make sure both PCs are running threadloom on the same Private Wi-Fi/LAN and allowed through Windows Firewall. Closed-PC handoffs use R2 / Hub automatically in Auto mode.")
+                        .small()
+                        .weak(),
+                );
             } else {
                 for p in &snap.peers {
-                    ui.label(format!("• {} ({}) — direct Wi-Fi P2P ready", p.device_name, p.addr));
+                    ui.horizontal(|ui| {
+                        ui.strong(&p.device_name);
+                        ui.label(egui::RichText::new(format!("({})", p.addr)).weak());
+                        if p.paired {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(34, 197, 94),
+                                "[Paired — Wi-Fi P2P ready]",
+                            );
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(245, 158, 11),
+                                "[Detected — Not Paired]",
+                            );
+                            if !p.vault_fingerprint.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("fp: {}", p.vault_fingerprint))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            if ui.small_button("Pair…").clicked() {
+                                self.tab = Tab::RoutingAndR2;
+                            }
+                        }
+                    });
                 }
             }
         });

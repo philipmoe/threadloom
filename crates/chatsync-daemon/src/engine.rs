@@ -328,6 +328,7 @@ pub struct Engine {
     codex: CodexAdapter,
     antigravity: AntigravityAdapter,
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
+    lan_vault_key: Arc<RwLock<Arc<VaultKey>>>,
     state: RwLock<EngineState>,
     sync_trigger: mpsc::UnboundedSender<SyncReason>,
     update_trigger: mpsc::UnboundedSender<UpdateTrigger>,
@@ -370,6 +371,9 @@ impl Engine {
             .map(|p| is_writable_installer_dir(&p))
             .unwrap_or(false);
 
+        let vault_key_arc = Arc::new(vault_key);
+        let lan_vault_key = Arc::new(RwLock::new(Arc::clone(&vault_key_arc)));
+
         let eng = Arc::new(Self {
             home,
             catalog: Mutex::new(catalog),
@@ -378,9 +382,10 @@ impl Engine {
             codex,
             antigravity,
             peers: Arc::new(RwLock::new(HashMap::new())),
+            lan_vault_key,
             state: RwLock::new(EngineState {
                 config,
-                vault_key: Arc::new(vault_key),
+                vault_key: vault_key_arc,
                 syncing: false,
                 on_battery: is_on_battery(),
                 eco_qos,
@@ -450,33 +455,40 @@ impl Engine {
 
     /// Start event-driven watchers, LAN discovery/server, power hooks, and adaptive sync loop.
     pub async fn start_background(self: &Arc<Self>, mut sync_rx: mpsc::UnboundedReceiver<SyncReason>) {
-        let (device_id, device_name, lan_port, vault_key) = {
+        let (device_id, device_name, lan_port) = {
             let st = self.state.read().await;
             (
                 st.config.device_id.clone(),
                 st.config.device_name.clone(),
                 st.config.lan_port,
-                Arc::clone(&st.vault_key),
             )
         };
 
-        // 1. Direct Wi-Fi LAN listener & authenticated multicast discovery.
+        // 1. Direct Wi-Fi LAN listener & multicast/broadcast discovery (hot-swappable Vault Key).
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<(String, String, Vec<u8>)>();
-        let bound_port = match spawn_lan_server(lan_port, Arc::clone(&vault_key), inbound_tx.clone()).await {
+        let bound_port = match spawn_lan_server(
+            lan_port,
+            Arc::clone(&self.lan_vault_key),
+            inbound_tx.clone(),
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("Could not bind LAN port {lan_port}: {e}; trying ephemeral port");
-                spawn_lan_server(0, Arc::clone(&vault_key), inbound_tx)
+                spawn_lan_server(0, Arc::clone(&self.lan_vault_key), inbound_tx)
                     .await
                     .unwrap_or(lan_port)
             }
         };
+        let eng_notify = Arc::clone(self);
         spawn_lan_discovery(
             device_id,
             device_name,
             bound_port,
-            vault_key,
+            Arc::clone(&self.lan_vault_key),
             Arc::clone(&self.peers),
+            Arc::new(move || eng_notify.notify_ui()),
         );
 
         // Process inbound direct Wi-Fi packs instantly (<100 ms latency!).
@@ -658,7 +670,12 @@ impl Engine {
                                     st.on_battery,
                                     st.config.keep_fast_cloud_on_battery,
                                 );
-                                let has_lan_peer = !eng.peers.read().await.is_empty();
+                                let has_lan_peer = eng
+                                    .peers
+                                    .read()
+                                    .await
+                                    .values()
+                                    .any(|p| p.paired);
                                 let (quiet, max_wait) = if has_lan_peer && st.config.sync_mode != SyncMode::CloudOnly {
                                     (policy.lan_quiet, policy.lan_max_wait)
                                 } else {
@@ -1056,7 +1073,14 @@ impl Engine {
                 return Err(export_errors.join("; "));
             }
 
-            let lan_peers: Vec<DiscoveredPeer> = self.peers.read().await.values().cloned().collect();
+            let lan_peers: Vec<DiscoveredPeer> = self
+                .peers
+                .read()
+                .await
+                .values()
+                .filter(|p| p.paired)
+                .cloned()
+                .collect();
             let usage = {
                 let cat = self.catalog.lock().unwrap();
                 cat.get_r2_usage(
@@ -1594,7 +1618,7 @@ impl Engine {
     pub async fn build_snapshot(&self) -> DaemonSnapshot {
         let st = self.state.read().await;
         let peers_raw = self.peers.read().await;
-        let peers: Vec<PeerInfo> = peers_raw
+        let mut peers: Vec<PeerInfo> = peers_raw
             .values()
             .map(|p| PeerInfo {
                 device_id: p.device_id.clone(),
@@ -1602,8 +1626,15 @@ impl Engine {
                 addr: p.addr.to_string(),
                 on_lan: true,
                 last_seen: p.last_seen,
+                paired: p.paired,
+                vault_fingerprint: p.vault_fingerprint.clone(),
             })
             .collect();
+        peers.sort_by(|a, b| {
+            b.paired
+                .cmp(&a.paired)
+                .then_with(|| a.device_name.to_lowercase().cmp(&b.device_name.to_lowercase()))
+        });
 
         let (r2_usage, pending_imports, conflicts, path_mappings) = {
             let cat = self.catalog.lock().unwrap();
@@ -1795,7 +1826,7 @@ impl Engine {
             TrayHealth::Syncing
         } else if !pending_imports.is_empty() || !conflicts.is_empty() || schema_drift {
             TrayHealth::ActionNeeded
-        } else if !peers.is_empty() && st.config.sync_mode != SyncMode::CloudOnly {
+        } else if peers.iter().any(|p| p.paired) && st.config.sync_mode != SyncMode::CloudOnly {
             TrayHealth::UpToDateLan
         } else if st.config.cloud.enabled {
             TrayHealth::UpToDateCloud
@@ -2070,8 +2101,17 @@ impl Engine {
                             pairing_code: None,
                         };
                     }
+                    let new_key_arc = Arc::new(new_key);
+                    *self.lan_vault_key.write().await = Arc::clone(&new_key_arc);
+                    {
+                        // Require fresh HMAC verification on the next beacon (<= 5s) before trusting paired=true.
+                        let mut peers_guard = self.peers.write().await;
+                        for p in peers_guard.values_mut() {
+                            p.paired = false;
+                        }
+                    }
                     let mut st = self.state.write().await;
-                    st.vault_key = Arc::new(new_key);
+                    st.vault_key = new_key_arc;
                     st.peer_head_etags.clear();
                     st.known_cloud_peers.clear();
                     drop(st);

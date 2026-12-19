@@ -137,6 +137,10 @@ impl R2UsageSnapshot {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub device_id: String,
@@ -144,6 +148,10 @@ pub struct PeerInfo {
     pub addr: String,
     pub on_lan: bool,
     pub last_seen: DateTime<Utc>,
+    #[serde(default = "default_true")]
+    pub paired: bool,
+    #[serde(default)]
+    pub vault_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
